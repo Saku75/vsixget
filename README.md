@@ -84,3 +84,8 @@ git checkout main && git pull
 git tag v1.0.0
 git push origin v1.0.0
 ```
+
+A release can also be cut without pushing a tag: run the Release workflow
+manually from the Actions tab (or via the API) and enter the version — the
+workflow then creates the tag itself at the current `main` commit after the
+same checks.

@@ -5,6 +5,14 @@ on:
     tags:
       # v followed by a digit, so tags like "verify-x" never trigger a release.
       - "v[0-9]*"
+  # Manual fallback for cutting a release without pushing a tag: the workflow
+  # creates the tag itself (via gh release create --target) at the dispatched
+  # commit, after the same on-main check.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag to create and release (e.g. v1.0.0)"
+        required: true
 
 permissions:
   contents: write
@@ -18,11 +26,26 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify tag points to a commit on main
+      - name: Determine version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
+          else
+            version="$GITHUB_REF_NAME"
+          fi
+          case "$version" in
+            v[0-9]*) ;;
+            *) echo "Invalid version '$version' (expected v<digit>…)." >&2; exit 1 ;;
+          esac
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Verify release commit is on main
         run: |
           git fetch origin main || { echo "No main branch on origin; not releasing." >&2; exit 1; }
           if ! git merge-base --is-ancestor "$(git rev-parse 'HEAD^{commit}')" origin/main; then
-            echo "Tag $GITHUB_REF_NAME does not point to a commit on main; not releasing." >&2
+            echo "$VERSION does not point to a commit on main; not releasing." >&2
             exit 1
           fi
 
@@ -42,7 +65,7 @@ jobs:
           mkdir -p dist
           for arch in amd64 arm64; do
             CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
-              go build -trimpath -ldflags "-s -w -X main.version=$GITHUB_REF_NAME" \
+              go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
               -o "dist/vsixget-linux-$arch" .
           done
           cd dist && sha256sum * > SHA256SUMS
@@ -51,6 +74,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes
+          # On manual dispatch the tag does not exist yet; --target makes
+          # GitHub create it at this commit. On tag pushes the tag already
+          # exists and is used as-is.
+          target_args=""
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            target_args="--target $GITHUB_SHA"
+          fi
+          gh release create "$VERSION" dist/* \
+            --title "$VERSION" \
+            --generate-notes $target_args
