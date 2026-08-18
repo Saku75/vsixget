@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -48,6 +49,17 @@ const (
 const universal = "universal"
 
 var defaultPlatforms = []string{universal, "web", "linux-x64", "win32-x64"}
+
+// knownPlatforms are the target platform identifiers the marketplace uses,
+// plus "universal". Validating against them turns a typo in -platforms into
+// an error instead of a silently incomplete mirror.
+var knownPlatforms = []string{
+	universal, "web",
+	"win32-x64", "win32-arm64", "win32-ia32",
+	"linux-x64", "linux-arm64", "linux-armhf",
+	"alpine-x64", "alpine-arm64",
+	"darwin-x64", "darwin-arm64",
+}
 
 type queryRequest struct {
 	Filters []queryFilter `json:"filters"`
@@ -102,7 +114,7 @@ func (v extVersion) preRelease() bool {
 }
 
 func (v extVersion) platform() string {
-	if v.TargetPlatform == "" {
+	if v.TargetPlatform == "" || v.TargetPlatform == universal {
 		return universal
 	}
 	return v.TargetPlatform
@@ -157,6 +169,9 @@ func parsePlatforms(s string) ([]string, error) {
 		if p == "" || seen[p] {
 			continue
 		}
+		if !slices.Contains(knownPlatforms, p) {
+			return nil, fmt.Errorf("unknown target platform %q (valid: %s)", p, strings.Join(knownPlatforms, ", "))
+		}
 		seen[p] = true
 		platforms = append(platforms, p)
 	}
@@ -166,11 +181,28 @@ func parsePlatforms(s string) ([]string, error) {
 	return platforms, nil
 }
 
-// pickVersion returns the newest stable version entry published for the given
-// target platform. The marketplace lists versions newest first.
-func pickVersion(versions []extVersion, platform string) (extVersion, bool) {
+// latestStable returns the extension's newest stable version string across
+// all target platforms. The marketplace lists versions newest first, which is
+// the ordering contract VS Code's own gallery client relies on.
+func latestStable(versions []extVersion) (string, bool) {
 	for _, v := range versions {
-		if v.platform() == platform && !v.preRelease() {
+		if !v.preRelease() {
+			return v.Version, true
+		}
+	}
+	return "", false
+}
+
+// pickVersion returns the entry for the given target platform at exactly the
+// given version. Anchoring on the latest stable version (rather than taking
+// each platform's newest entry independently) prevents downloading obsolete
+// builds for platforms an extension stopped publishing — e.g. the years-old
+// universal packages of extensions that later went platform-specific. This
+// matches VS Code, which derives an extension's target platforms from its
+// latest version only.
+func pickVersion(versions []extVersion, platform, version string) (extVersion, bool) {
+	for _, v := range versions {
+		if v.Version == version && v.platform() == platform && !v.preRelease() {
 			return v, true
 		}
 	}
@@ -235,7 +267,9 @@ func queryExtension(c *http.Client, id string) (*extension, error) {
 		return nil, fmt.Errorf("marketplace query failed: %s", resp.Status)
 	}
 	var qr queryResponse
-	if err := json.NewDecoder(resp.Body).Decode(&qr); err != nil {
+	// Cap the decode so a hostile or broken endpoint cannot OOM the process;
+	// legitimate single-extension responses are at most a few MB.
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&qr); err != nil {
 		return nil, fmt.Errorf("decoding marketplace response: %w", err)
 	}
 	if len(qr.Results) == 0 || len(qr.Results[0].Extensions) == 0 {
@@ -251,12 +285,19 @@ func queryExtension(c *http.Client, id string) (*extension, error) {
 // download fetches the first URL that works into dest, writing through a
 // temporary file so an interrupted run never leaves a partial .vsix behind.
 func download(c *http.Client, urls []string, dest string) (int64, error) {
+	if len(urls) == 0 {
+		return 0, errors.New("marketplace response contained no download URLs")
+	}
 	tmp := dest + ".part"
 	var lastErr error
 	for _, u := range urls {
 		n, err := fetch(c, u, tmp)
 		if err == nil {
-			return n, os.Rename(tmp, dest)
+			if rerr := os.Rename(tmp, dest); rerr != nil {
+				os.Remove(tmp)
+				return 0, rerr
+			}
+			return n, nil
 		}
 		lastErr = err
 	}
@@ -264,8 +305,33 @@ func download(c *http.Client, urls []string, dest string) (int64, error) {
 	return 0, lastErr
 }
 
-func fetch(c *http.Client, u, dest string) (int64, error) {
-	req, err := http.NewRequest(http.MethodGet, u, nil)
+// httpsOnlyRedirect enforces the HTTPS-only rule on every redirect hop, not
+// just the initial URL — Go's default policy would happily follow an
+// https-to-http downgrade redirect. Setting CheckRedirect also disables the
+// default 10-hop limit, so it is restored here.
+func httpsOnlyRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL.Scheme != "https" {
+		return fmt.Errorf("refusing redirect to non-HTTPS URL %q", req.URL)
+	}
+	return nil
+}
+
+func newHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, CheckRedirect: httpsOnlyRedirect}
+}
+
+func fetch(c *http.Client, rawURL, dest string) (int64, error) {
+	// Asset URLs come from the (untrusted) marketplace response; never follow
+	// them onto plain http or a non-HTTP scheme.
+	if u, err := url.Parse(rawURL); err != nil {
+		return 0, err
+	} else if u.Scheme != "https" {
+		return 0, fmt.Errorf("refusing non-HTTPS download URL %q", rawURL)
+	}
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -299,23 +365,36 @@ type stats struct {
 	failed     int
 }
 
-// process downloads every requested platform build the extension publishes.
-// Platforms the extension does not publish are skipped; it is an error only
-// when nothing matches at all.
+// process downloads the extension's latest stable version for every requested
+// target platform published at that version. Platforms without a build at
+// that version — including ones the extension stopped publishing — are
+// skipped; it is an error only when nothing matches at all.
 func process(query, dl *http.Client, id string, platforms []string, outDir string, st *stats) error {
 	ext, err := queryExtension(query, id)
 	if err != nil {
 		return err
 	}
 	canonical := ext.Publisher.PublisherName + "." + ext.ExtensionName
+	// The response is untrusted input; its fields end up in filesystem paths.
+	if !validID(canonical) {
+		return fmt.Errorf("marketplace returned a suspicious extension identity %q", canonical)
+	}
+	latest, ok := latestStable(ext.Versions)
+	if !ok {
+		return errors.New("has only pre-release versions")
+	}
 	matched := 0
 	for _, p := range platforms {
-		v, ok := pickVersion(ext.Versions, p)
+		v, ok := pickVersion(ext.Versions, p, latest)
 		if !ok {
 			continue
 		}
 		matched++
-		dest := filepath.Join(outDir, fileName(canonical, v.Version, p))
+		name := fileName(canonical, v.Version, p)
+		if strings.ContainsAny(name, `/\`) {
+			return fmt.Errorf("refusing suspicious file name %q built from marketplace metadata", name)
+		}
+		dest := filepath.Join(outDir, name)
 		if _, err := os.Stat(dest); err == nil {
 			fmt.Printf("%-40s %-10s %s (already present)\n", canonical, p, v.Version)
 			st.present++
@@ -329,7 +408,7 @@ func process(query, dl *http.Client, id string, platforms []string, outDir strin
 		st.downloaded++
 	}
 	if matched == 0 {
-		return fmt.Errorf("no stable version for any of: %s", strings.Join(platforms, ", "))
+		return fmt.Errorf("latest stable version %s is not published for any of: %s", latest, strings.Join(platforms, ", "))
 	}
 	return nil
 }
@@ -353,8 +432,8 @@ Usage:
 
 The extensions file (default "extensions.txt") lists one extension ID
 (publisher.extension) per line. Blank lines and # comments are ignored.
-For each extension, the latest stable version of every requested target
-platform it publishes is downloaded.
+For each extension, its latest stable version is downloaded for every
+requested target platform it is published for at that version.
 
 Flags:
 `, version)
@@ -364,7 +443,7 @@ Flags:
 func main() {
 	outDir := flag.String("o", ".", "directory to download .vsix files into")
 	platformsFlag := flag.String("platforms", strings.Join(defaultPlatforms, ","),
-		"comma-separated target platforms to download when published\n(\"universal\" is the platform-independent build)")
+		"comma-separated target platforms to download when published\n(\"universal\" is the platform-independent build; unknown names are rejected)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Usage = usage
 	flag.Parse()
@@ -405,9 +484,22 @@ func main() {
 	if err := os.MkdirAll(*outDir, 0o755); err != nil {
 		fatal(err)
 	}
+	// Sweep temp files stranded by interrupted or killed earlier runs; once
+	// the extension moves on to a newer version, no download would ever
+	// reference the stale name again.
+	if entries, err := os.ReadDir(*outDir); err == nil {
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".vsix.part") {
+				os.Remove(filepath.Join(*outDir, e.Name()))
+			}
+		}
+	}
 
-	queryClient := &http.Client{Timeout: 30 * time.Second}
-	dlClient := &http.Client{Timeout: 15 * time.Minute}
+	// The timeouts span reading the full response body; version histories can
+	// be several MB and .vsix files tens of MB, so leave slow links room
+	// without hanging forever.
+	queryClient := newHTTPClient(2 * time.Minute)
+	dlClient := newHTTPClient(15 * time.Minute)
 
 	var st stats
 	for _, id := range ids {

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -41,7 +44,12 @@ func TestPickVersion(t *testing.T) {
 		{Version: "2.0.0"}, // universal stable
 		{Version: "2.0.0", TargetPlatform: "linux-x64"}, // platform stable
 		{Version: "1.9.0"}, // older stable
-		{Version: "1.8.0", TargetPlatform: "win32-x64"}, // lagging platform
+		{Version: "1.8.0", TargetPlatform: "win32-x64"}, // dropped platform: last build predates latest stable
+	}
+
+	latest, ok := latestStable(versions)
+	if !ok || latest != "2.0.0" {
+		t.Fatalf("latestStable = %q, %v; want 2.0.0, true", latest, ok)
 	}
 
 	tests := []struct {
@@ -51,24 +59,26 @@ func TestPickVersion(t *testing.T) {
 	}{
 		{universal, "2.0.0", true},
 		{"linux-x64", "2.0.0", true},
-		{"win32-x64", "1.8.0", true},
+		// win32-x64's newest build predates the latest stable release, so the
+		// platform counts as no longer published rather than yielding 1.8.0.
+		{"win32-x64", "", false},
 		{"web", "", false},
 	}
 	for _, tt := range tests {
-		v, ok := pickVersion(versions, tt.platform)
+		v, ok := pickVersion(versions, tt.platform, latest)
 		if ok != tt.ok || v.Version != tt.want {
 			t.Errorf("pickVersion(%q) = %q, %v; want %q, %v", tt.platform, v.Version, ok, tt.want, tt.ok)
 		}
 	}
 }
 
-func TestPickVersionAllPreRelease(t *testing.T) {
+func TestLatestStableAllPreRelease(t *testing.T) {
 	versions := []extVersion{
 		{Version: "0.2.0", Properties: []property{{Key: preReleaseKey, Value: "true"}}},
 		{Version: "0.1.0", Properties: []property{{Key: preReleaseKey, Value: "true"}}},
 	}
-	if _, ok := pickVersion(versions, universal); ok {
-		t.Error("pickVersion picked a pre-release version")
+	if latest, ok := latestStable(versions); ok {
+		t.Errorf("latestStable picked pre-release version %q", latest)
 	}
 }
 
@@ -115,5 +125,27 @@ func TestParsePlatforms(t *testing.T) {
 
 	if _, err := parsePlatforms(" , "); err == nil {
 		t.Error("parsePlatforms of empty input: expected error, got none")
+	}
+
+	if _, err := parsePlatforms("universal,linux-x86"); err == nil {
+		t.Error("parsePlatforms of unknown platform: expected error, got none")
+	}
+}
+
+func TestDownloadNoURLs(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "x.vsix")
+	if _, err := download(http.DefaultClient, nil, dest); err == nil {
+		t.Error("download with no URLs: expected error, got nil (phantom success)")
+	}
+	if _, err := os.Stat(dest); err == nil {
+		t.Error("download with no URLs created the destination file")
+	}
+}
+
+func TestFetchRejectsNonHTTPS(t *testing.T) {
+	for _, u := range []string{"http://example.com/pkg", "ftp://example.com/pkg", "file:///etc/passwd"} {
+		if _, err := fetch(http.DefaultClient, u, filepath.Join(t.TempDir(), "x.part")); err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
+			t.Errorf("fetch(%q): err = %v, want non-HTTPS refusal", u, err)
+		}
 	}
 }

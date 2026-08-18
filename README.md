@@ -28,14 +28,18 @@ esbenp.prettier-vscode
 rust-lang.rust-analyzer  # platform-specific: linux-x64 and win32-x64 builds
 ```
 
-For every extension, vsixget downloads the **latest stable version**
-(pre-releases are skipped) of each requested target platform the extension
-actually publishes. Most extensions only publish a `universal` build, so that
+For every extension, vsixget determines the **latest stable version**
+(pre-releases are skipped) and downloads it for each requested target platform
+it is published for. Most extensions only publish a `universal` build, so that
 is all you get for them; platform-specific extensions such as
-`rust-lang.rust-analyzer` yield one file per matching platform. Files that
-already exist in the output directory are skipped, so re-running only fetches
-what changed. It is an error only when an extension publishes none of the
-requested platforms.
+`rust-lang.rust-analyzer` yield one file per matching platform. A platform
+counts as published only if it has a build at that latest stable version — so
+platforms an extension stopped shipping (for example the years-old `universal`
+packages of extensions that later went platform-specific) are skipped rather
+than downloaded as if current, matching how VS Code itself resolves target
+platforms. Files that already exist in the output directory are skipped, so
+re-running only fetches what changed. It is an error only when an extension's
+latest stable version covers none of the requested platforms.
 
 Downloads are named like the marketplace does:
 
@@ -47,9 +51,10 @@ rust-lang.rust-analyzer-0.4.2560@linux-x64.vsix
 ### Target platforms
 
 `universal` (the platform-independent build) plus the marketplace's target
-platform identifiers: `win32-x64`, `win32-arm64`, `linux-x64`, `linux-arm64`,
-`linux-armhf`, `alpine-x64`, `alpine-arm64`, `darwin-x64`, `darwin-arm64`,
-and `web`. Example:
+platform identifiers: `win32-x64`, `win32-arm64`, `win32-ia32`, `linux-x64`,
+`linux-arm64`, `linux-armhf`, `alpine-x64`, `alpine-arm64`, `darwin-x64`,
+`darwin-arm64`, and `web`. Anything else is rejected with an error, so a typo
+cannot silently shrink the mirror. Example:
 
 ```
 vsixget -o ./vsix -platforms universal,darwin-arm64 extensions.txt
@@ -66,12 +71,16 @@ go build .
 
 ## Releases
 
-Pushing a tag matching `v*` (e.g. `v1.0.0`) that points to a commit on `main`
-triggers the [release workflow](.github/workflows/release.yml), which runs the
-tests and publishes a GitHub release with `linux-amd64` and `linux-arm64`
-binaries plus a `SHA256SUMS` file. Tags on commits not on `main` are ignored.
+Pushing a version tag (`v` followed by a digit, e.g. `v1.0.0`) that points to
+a commit on `main` triggers the
+[release workflow](.github/workflows/release.yml), which runs the tests and
+publishes a GitHub release with `linux-amd64` and `linux-arm64` binaries plus
+a `SHA256SUMS` file. The workflow refuses to release — the run fails with an
+explanatory message — when the tagged commit is not on `main`, so always tag
+from an up-to-date `main` checkout:
 
 ```
+git checkout main && git pull
 git tag v1.0.0
 git push origin v1.0.0
 ```
