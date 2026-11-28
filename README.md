@@ -1,18 +1,21 @@
 # vsixget
 
-A small Go tool that downloads `.vsix` packages from the
+[![CI](https://github.com/Saku75/vsixget/actions/workflows/ci.yml/badge.svg)](https://github.com/Saku75/vsixget/actions/workflows/ci.yml)
+
+A small Go tool that keeps a local mirror of `.vsix` packages from the
 [Visual Studio Code Marketplace](https://marketplace.visualstudio.com/vscode)
-for a configured list of extensions — in parallel, with a docker-compose-style
-live progress view, per-extension version pinning, and automatic pruning of
-outdated files.
+for a configured list of extensions — downloading in parallel with a
+docker-compose-style live progress view, per-extension version pinning,
+resolution for a specific VS Code release, and automatic pruning of outdated
+files.
 
 ```
 [+] Fetching 5 extension(s) 2/5
- ✔ Demo.alpha   2.0.0 downloaded 1 file(s) (2.9 MB)
- ✔ Demo.beta    1.5.0 downloaded 2 file(s) (4.5 MB)
- ⠧ Demo.gamma   universal 0.3.0-beta ━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌  32% 384.0 KB / 1.1 MB
- ⠧ Demo.delta   universal 1.0.0 ━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌  11% 64.0 KB / 585.9 KB
- · demo.missing waiting
+ ✔ golang.go                 0.48.0 → 0.49.1 downloaded 1 file(s) (28.3 MB)
+ ✔ ms-python.python          2026.14.0 up to date (2026.18.0 needs a newer VS Code)
+ ⠧ rust-lang.rust-analyzer   linux-x64 0.4.2560 ━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌  32% 10.6 MB / 33.0 MB
+ ⠧ esbenp.prettier-vscode    universal 11.0.0 download failed: 503 Service Unavailable — retrying (2/3)
+ · editorconfig.editorconfig waiting
 ```
 
 ## Usage
@@ -176,20 +179,71 @@ default.
 
 ## Install
 
-Download a binary from the [releases page](https://github.com/Saku75/vsixget/releases),
-or build from source (Go 1.27+):
+Download a binary for Linux (amd64, arm64) or Windows (amd64) from the
+[releases page](https://github.com/Saku75/vsixget/releases), or build from
+source (Go 1.27+):
 
 ```
 go build .
 ```
+
+## Scheduled mirror with GitHub Actions
+
+A starting point for keeping a mirror fresh on a schedule: a workflow, in the
+repository that holds your `vsixget.json`, that restores the previous mirror,
+syncs it, and publishes the result as an artifact. Because the mirror is
+carried over between runs, each run only downloads what changed.
+
+```yaml
+name: Mirror extensions
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # daily
+  workflow_dispatch:
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install vsixget
+        run: |
+          base=https://github.com/Saku75/vsixget/releases/latest/download
+          curl -fsSLO "$base/vsixget-linux-amd64"
+          curl -fsSLO "$base/SHA256SUMS"
+          sha256sum --check --ignore-missing SHA256SUMS
+          chmod +x vsixget-linux-amd64
+
+      # Carry the mirror over from the previous run. Cache entries are
+      # immutable, hence a unique key per run with a prefix to restore from.
+      - uses: actions/cache@v6
+        with:
+          path: extensions
+          key: vsix-mirror-${{ github.run_id }}
+          restore-keys: vsix-mirror-
+
+      - name: Sync
+        run: ./vsixget-linux-amd64 -o extensions vsixget.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: extensions
+          path: extensions
+```
+
+Swap the last step for wherever the mirror should live — a release, a file
+share, object storage. To be alerted about updates without downloading them,
+run `vsixget -check` instead and act on exit status 3.
 
 ## Releases
 
 Pushing a version tag (`v` followed by a digit, e.g. `v1.0.0`) that points to
 a commit on `main` triggers the
 [release workflow](.github/workflows/release.yml), which runs the tests and
-publishes a GitHub release with `linux-amd64` and `linux-arm64` binaries plus
-a `SHA256SUMS` file. The workflow refuses to release — the run fails with an
+publishes a GitHub release with `linux-amd64`, `linux-arm64`, and
+`windows-amd64` binaries plus a `SHA256SUMS` file. The workflow refuses to release — the run fails with an
 explanatory message — when the tagged commit is not on `main`, so always tag
 from an up-to-date `main` checkout:
 

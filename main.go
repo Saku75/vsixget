@@ -44,6 +44,10 @@ target platform it is published for at that version; files already present
 are kept. Unless pruning is disabled, files of listed extensions that no
 longer match the config (old versions, dropped platforms) are then removed.
 
+Optional config settings resolve versions for a specific VS Code release
+("engine") and control the reporting of required extensions that the config
+does not list ("dependencies").
+
 With -check nothing is written: vsixget reports what a run would download
 and prune, and exits with status 3 if the output directory is out of date.
 

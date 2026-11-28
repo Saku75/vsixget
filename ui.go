@@ -215,7 +215,7 @@ var spinnerFrames = []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
 
 // uiCapable reports whether stdout is a terminal that can take the live view.
 func uiCapable() bool {
-	return term.IsTerminal(int(os.Stdout.Fd())) && os.Getenv("TERM") != "dumb"
+	return term.IsTerminal(int(os.Stdout.Fd())) && os.Getenv("TERM") != "dumb" && enableVT(os.Stdout)
 }
 
 func newUI(tasks []*task, plain, check bool) *ui {
