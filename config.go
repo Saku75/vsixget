@@ -28,15 +28,17 @@ type config struct {
 	Prune        *bool           `json:"prune,omitempty"`
 	Engine       *engineVersion  `json:"engine,omitempty"`       // VS Code release the mirror must be installable on
 	Dependencies string          `json:"dependencies,omitempty"` // warn (default), ignore, or error
+	Removed      string          `json:"removed,omitempty"`      // block (default), warn, or ignore
 	Extensions   []extensionSpec `json:"extensions"`
 }
 
 func (c *config) pruneEnabled() bool { return c.Prune == nil || *c.Prune }
 
 type extensionSpec struct {
-	ID        string   `json:"id"`
-	Version   string   `json:"version,omitempty"`
-	Platforms []string `json:"platforms,omitempty"`
+	ID           string   `json:"id"`
+	Version      string   `json:"version,omitempty"`
+	Platforms    []string `json:"platforms,omitempty"`
+	AllowRemoved bool     `json:"allowRemoved,omitempty"` // mirror it even if listed as removed for cause
 }
 
 // UnmarshalJSON accepts both entry forms: "publisher.extension" and
@@ -82,6 +84,9 @@ func loadConfig(path string) (*config, error) {
 	}
 	if cfg.Dependencies == "" {
 		cfg.Dependencies = dependenciesWarn
+	}
+	if cfg.Removed == "" {
+		cfg.Removed = removedBlock
 	}
 	seen := make(map[string]int)
 	for i := range cfg.Extensions {

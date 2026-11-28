@@ -236,6 +236,8 @@ func parsePlatforms(s string) ([]string, error) {
 	return platforms, nil
 }
 
+var errNotFound = errors.New("not found on the marketplace")
+
 // queryExtension looks an extension up on the marketplace, retrying transient
 // failures.
 func queryExtension(ctx context.Context, c *http.Client, id string, onRetry retryFunc) (*extension, error) {
@@ -281,7 +283,7 @@ func queryOnce(ctx context.Context, c *http.Client, id string) (*extension, erro
 		return nil, fmt.Errorf("decoding marketplace response: %w", err)
 	}
 	if len(qr.Results) == 0 || len(qr.Results[0].Extensions) == 0 {
-		return nil, errors.New("not found on the marketplace")
+		return nil, errNotFound
 	}
 	ext := qr.Results[0].Extensions[0]
 	if len(ext.Versions) == 0 {

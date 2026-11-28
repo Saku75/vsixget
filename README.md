@@ -88,6 +88,7 @@ An extension is either a plain `"publisher.extension"` string or an object:
 | `id` | required | Extension ID as shown on its marketplace page |
 | `version` | `"latest"` | `"latest"` (newest stable), `"prerelease"` (newest including pre-releases), or an exact version such as `"1.43.2"` |
 | `platforms` | top-level `platforms` | Target platforms for this extension only |
+| `allowRemoved` | `false` | Mirror it even if it is listed as removed for cause, see [Removed extensions](#removed-extensions) |
 
 The top-level settings:
 
@@ -97,6 +98,7 @@ The top-level settings:
 | `prune` | `true` | Remove outdated files of listed extensions, see [Pruning](#pruning) |
 | `engine` | unset | VS Code version the mirror must be installable on, see [Engine pinning](#engine-pinning) |
 | `dependencies` | `"warn"` | `"warn"`, `"ignore"`, or `"error"`, see [Dependencies](#dependencies) |
+| `removed` | `"block"` | `"block"`, `"warn"`, or `"ignore"`, see [Removed extensions](#removed-extensions) |
 
 ### How versions are picked
 
@@ -150,6 +152,35 @@ warning: ms-python.python depends on ms-python.debugpy, which is not in the conf
 Set `"dependencies"` to `"error"` to fail the run on such gaps (useful in CI),
 or to `"ignore"` to silence them. Extensions built into VS Code are never
 reported, and nothing is fetched that the config does not list.
+
+### Removed extensions
+
+Microsoft keeps a public
+[list of extensions removed from the Marketplace](https://github.com/microsoft/vsmarketplace/blob/main/RemovedPackages.md),
+most of them for cause: malware, impersonation of popular extensions,
+untrustworthy publishers. Once an extension is removed the Marketplace stops
+serving it — but a mirror keeps serving the last copy it downloaded. So on
+every run vsixget fetches that list, and an extension on it that was removed
+for cause is not downloaded, has its files deleted from the output directory
+(whatever the `prune` setting), and fails the run with the date and reason:
+
+```
+ ✘ alex09x.rust-intelligence       removed from the marketplace on 11/25/2026 (Malware) — not mirrored
+purged alex09x.rust-intelligence-0.9.0@linux-x64.vsix
+purged alex09x.rust-intelligence-1.0.0.vsix
+```
+
+Extensions withdrawn at their publisher's own request or as deprecated are
+not a threat to anyone holding a copy: they are never blocked and their
+mirrored files stay. A file of a removed extension that the config does not
+list is reported but, like every file vsixget does not manage, left alone.
+
+Set `"removed"` to `"warn"` to only report listed extensions, or to
+`"ignore"` to skip the check. Should an extension have been removed by
+mistake and reinstated while still on the list, `"allowRemoved": true` on its
+entry exempts it. The list is fetched from `raw.githubusercontent.com`; when
+it cannot be reached, mirroring continues, but a blocking run exits with
+status 1 because the check did not happen.
 
 ### Pruning
 

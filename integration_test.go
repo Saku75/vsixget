@@ -10,9 +10,24 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// fakeRemovedList is what the fake serves as the removed-extensions list:
+// Test-Pub.migrated was removed as malware, gone.owner was withdrawn by its
+// owner (and is not on the fake marketplace), and Unmanaged.Evil is a removed
+// extension that no test config lists.
+const fakeRemovedList = `| Extension Identifier | Removal Date | Type |
+|---|---|---|
+| Test-Pub.migrated | 11/25/2026 | Malware |
+| gone.owner | 5/11/2026 | Owner Request |
+| Unmanaged.Evil | 11/24/2026 | Impersonation |
+`
+
+// removedListHits counts requests for the fake's removed-extensions list.
+var removedListHits atomic.Int32
 
 // fakeMarketplace serves an extensionquery endpoint and VSIX assets shaped
 // like the real gallery API, over TLS since vsixget refuses plain-http asset
@@ -155,6 +170,11 @@ func fakeMarketplace(t *testing.T) *httptest.Server {
 		}`, srv.URL)
 	})
 
+	mux.HandleFunc("/removed.md", func(w http.ResponseWriter, r *http.Request) {
+		removedListHits.Add(1)
+		fmt.Fprint(w, fakeRemovedList)
+	})
+
 	serve := func(path, marker string) {
 		mux.HandleFunc(path+"/"+vsixAssetType, func(w http.ResponseWriter, r *http.Request) {
 			w.Write(vsixBytes(t, marker))
@@ -211,8 +231,10 @@ func runTaskFor(t *testing.T, srv *httptest.Server, spec extensionSpec, platform
 	return tk
 }
 
+// testConfig lists the given extensions at their latest version. It does not
+// consult the removed-extensions list; tests of that check opt in.
 func testConfig(ids ...string) *config {
-	cfg := &config{Platforms: defaultPlatforms}
+	cfg := &config{Platforms: defaultPlatforms, Removed: removedIgnore}
 	for _, id := range ids {
 		cfg.Extensions = append(cfg.Extensions, extensionSpec{ID: id, Version: versionLatest})
 	}
@@ -407,6 +429,147 @@ func TestRunDependencyModes(t *testing.T) {
 	cfg.Dependencies = dependenciesError
 	if code := run(ctx, cfg, opts()); code != exitOK {
 		t.Errorf("dependencies error without dependencies: exit %d, want %d", code, exitOK)
+	}
+}
+
+// TestRunBlocksRemovedExtension is the removal check end to end: an extension
+// removed for cause is not fetched, its mirrored files are purged, and the run
+// fails — while everything else in the mirror is left exactly as it should be.
+func TestRunBlocksRemovedExtension(t *testing.T) {
+	srv := fakeMarketplace(t)
+	useFake(t, srv)
+	ctx := context.Background()
+	outDir := t.TempDir()
+	writeFiles(t, outDir,
+		"Test-Pub.migrated-2.0.0@linux-x64.vsix", // mirrored before the removal
+		"test-pub.migrated-2.0.0@win32-x64.vsix",
+		"gone.owner-1.0.0.vsix",     // withdrawn by its owner: harmless, must survive
+		"Unmanaged.Evil-1.0.0.vsix", // removed for cause, but not this config's to delete
+	)
+	cfg := testConfig("test-pub.test-ext", "test-pub.migrated", "gone.owner")
+	cfg.Removed = removedBlock
+	opts := options{outDir: outDir, jobs: 2, plain: true, prune: true}
+	exists := func(name string) bool {
+		_, err := os.Stat(filepath.Join(outDir, name))
+		return err == nil
+	}
+
+	// A check reports the purge without performing it.
+	check := opts
+	check.check = true
+	if code := run(ctx, cfg, check); code != exitFailed {
+		t.Errorf("check with a removed extension: exit %d, want %d", code, exitFailed)
+	}
+	if !exists("Test-Pub.migrated-2.0.0@linux-x64.vsix") {
+		t.Fatal("check purged a file")
+	}
+
+	if code := run(ctx, cfg, opts); code != exitFailed {
+		t.Errorf("run with a removed extension: exit %d, want %d", code, exitFailed)
+	}
+	for _, gone := range []string{
+		"Test-Pub.migrated-2.0.0@linux-x64.vsix",
+		"test-pub.migrated-2.0.0@win32-x64.vsix",
+		"Test-Pub.migrated-3.0.0@linux-x64.vsix", // must not have been fetched either
+		"Test-Pub.migrated-3.0.0@win32-x64.vsix",
+	} {
+		if exists(gone) {
+			t.Errorf("%s is in the mirror although the extension was removed for cause", gone)
+		}
+	}
+	for _, kept := range []string{"gone.owner-1.0.0.vsix", "Unmanaged.Evil-1.0.0.vsix"} {
+		if !exists(kept) {
+			t.Errorf("%s was deleted; only files of blocked, listed extensions may be purged", kept)
+		}
+	}
+	assertVSIX(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0.vsix"), "universal")
+}
+
+func TestRunRemovedModes(t *testing.T) {
+	srv := fakeMarketplace(t)
+	useFake(t, srv)
+	ctx := context.Background()
+	mirrored := func(outDir string) bool {
+		_, err := os.Stat(filepath.Join(outDir, "Test-Pub.migrated-3.0.0@linux-x64.vsix"))
+		return err == nil
+	}
+	fetch := func(cfg *config) (int, string) {
+		outDir := t.TempDir()
+		return run(ctx, cfg, options{outDir: outDir, jobs: 1, plain: true, prune: true}), outDir
+	}
+
+	// "warn" reports the removal but still mirrors.
+	cfg := testConfig("test-pub.migrated")
+	cfg.Removed = removedWarn
+	if code, outDir := fetch(cfg); code != exitOK || !mirrored(outDir) {
+		t.Errorf("warn: exit %d, mirrored %v; want %d, true", code, mirrored(outDir), exitOK)
+	}
+
+	// An explicitly allowed extension is mirrored even while blocking.
+	cfg = testConfig("test-pub.migrated")
+	cfg.Removed = removedBlock
+	cfg.Extensions[0].AllowRemoved = true
+	if code, outDir := fetch(cfg); code != exitOK || !mirrored(outDir) {
+		t.Errorf("allowRemoved: exit %d, mirrored %v; want %d, true", code, mirrored(outDir), exitOK)
+	}
+
+	// "ignore" does not even fetch the list.
+	removedListHits.Store(0)
+	cfg = testConfig("test-pub.migrated")
+	cfg.Removed = removedIgnore
+	if code, outDir := fetch(cfg); code != exitOK || !mirrored(outDir) || removedListHits.Load() != 0 {
+		t.Errorf("ignore: exit %d, mirrored %v, list requests %d; want %d, true, 0", code, mirrored(outDir), removedListHits.Load(), exitOK)
+	}
+}
+
+// When the list cannot be fetched, mirroring still proceeds — but a blocking
+// config must not report success for a check that did not happen.
+func TestRunRemovedListUnavailable(t *testing.T) {
+	srv := fakeMarketplace(t)
+	useFake(t, srv)
+	removedListURL = srv.URL + "/no-such-list.md"
+	ctx := context.Background()
+
+	for mode, want := range map[string]int{removedBlock: exitFailed, removedWarn: exitOK} {
+		outDir := t.TempDir()
+		cfg := testConfig("test-pub.test-ext")
+		cfg.Removed = mode
+		if code := run(ctx, cfg, options{outDir: outDir, jobs: 1, plain: true, prune: true}); code != want {
+			t.Errorf("removed %q with the list unavailable: exit %d, want %d", mode, code, want)
+		}
+		assertVSIX(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0.vsix"), "universal")
+	}
+}
+
+// An extension withdrawn by its owner is not blocked, but when it is gone from
+// the marketplace the failure says why.
+func TestProcessNotFoundNamesItsRemoval(t *testing.T) {
+	srv := fakeMarketplace(t)
+	useFake(t, srv)
+	ctx := context.Background()
+	list, err := fetchRemovedList(ctx, newHTTPClient(time.Minute))
+	if err != nil {
+		t.Fatalf("fetchRemovedList: %v", err)
+	}
+
+	tk := newTask("gone.owner")
+	env := &runEnv{
+		query:     newHTTPClient(time.Minute),
+		dl:        newHTTPClient(time.Minute),
+		root:      openRoot(t, t.TempDir()),
+		ui:        newUI([]*task{tk}, true, false),
+		platforms: defaultPlatforms,
+		removed:   list,
+		block:     true,
+	}
+	env.processTask(ctx, extensionSpec{ID: "gone.owner", Version: versionLatest}, tk)
+	if tk.ok || tk.blocked || tk.err == nil {
+		t.Fatalf("task: ok %v, blocked %v, err %v; want a plain failure", tk.ok, tk.blocked, tk.err)
+	}
+	for _, part := range []string{"not found", "5/11/2026", "Owner Request"} {
+		if !strings.Contains(tk.err.Error(), part) {
+			t.Errorf("err = %q, want it to mention %q", tk.err, part)
+		}
 	}
 }
 

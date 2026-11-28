@@ -34,9 +34,9 @@ func ownedVersion(name, id string) (string, bool) {
 	return version, true
 }
 
-// listVSIX returns the names of the .vsix files in the output directory; root
-// may be nil (a check against a directory that does not exist yet).
-func listVSIX(root *os.Root) []string {
+// listFiles returns the names of the files in the output directory; root may
+// be nil (a check against a directory that does not exist yet).
+func listFiles(root *os.Root) []string {
 	if root == nil {
 		return nil
 	}
@@ -46,8 +46,19 @@ func listVSIX(root *os.Root) []string {
 	}
 	var names []string
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".vsix") {
+		if !e.IsDir() {
 			names = append(names, e.Name())
+		}
+	}
+	return names
+}
+
+// listVSIX returns the names of the .vsix files in the output directory.
+func listVSIX(root *os.Root) []string {
+	var names []string
+	for _, name := range listFiles(root) {
+		if strings.HasSuffix(strings.ToLower(name), ".vsix") {
+			names = append(names, name)
 		}
 	}
 	return names

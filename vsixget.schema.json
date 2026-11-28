@@ -31,6 +31,12 @@
       "default": "warn",
       "description": "What to do when a listed extension depends on, or is an extension pack including, an extension that is not listed: \"warn\" reports it, \"ignore\" stays silent, \"error\" additionally fails the run."
     },
+    "removed": {
+      "type": "string",
+      "enum": ["block", "warn", "ignore"],
+      "default": "block",
+      "description": "How to treat extensions that Microsoft's list of removed Marketplace extensions names as removed for cause (malware, impersonation, and the like): \"block\" refuses to mirror them, deletes their files from the output directory, and fails the run; \"warn\" only reports them; \"ignore\" does not consult the list. Extensions withdrawn at their publisher's request or as deprecated are never blocked."
+    },
     "extensions": {
       "type": "array",
       "minItems": 1,
@@ -52,6 +58,11 @@
             "platforms": {
               "$ref": "#/$defs/platforms",
               "description": "Target platforms for this extension, overriding the top-level default."
+            },
+            "allowRemoved": {
+              "type": "boolean",
+              "default": false,
+              "description": "Mirror this extension even though the list of removed Marketplace extensions names it — for an extension that was removed by mistake and reinstated."
             }
           }
         }

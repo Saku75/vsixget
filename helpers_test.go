@@ -77,14 +77,15 @@ func openRoot(t *testing.T, dir string) *os.Root {
 	return root
 }
 
-// useFake points the marketplace query URL and all HTTP clients at a test
-// server for the duration of the test.
+// useFake points the marketplace query URL, the removed-extensions list URL,
+// and all HTTP clients at a test server for the duration of the test.
 func useFake(t *testing.T, srv *httptest.Server) {
 	t.Helper()
-	oldURL, oldTransport := queryURL, httpTransport
+	oldURL, oldList, oldTransport := queryURL, removedListURL, httpTransport
 	queryURL = srv.URL + "/_apis/public/gallery/extensionquery"
+	removedListURL = srv.URL + "/removed.md"
 	httpTransport = srv.Client().Transport
-	t.Cleanup(func() { queryURL, httpTransport = oldURL, oldTransport })
+	t.Cleanup(func() { queryURL, removedListURL, httpTransport = oldURL, oldList, oldTransport })
 }
 
 func writeFiles(t *testing.T, dir string, names ...string) {

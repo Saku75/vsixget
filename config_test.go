@@ -83,6 +83,24 @@ func TestLoadConfigEngineAndDependencies(t *testing.T) {
 	}
 }
 
+func TestLoadConfigRemoved(t *testing.T) {
+	cfg, err := loadConfig(writeConfig(t, `{"extensions": ["a.b"]}`))
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Removed != removedBlock || cfg.Extensions[0].AllowRemoved {
+		t.Errorf("defaults = removed %q, allowRemoved %v; want block, false", cfg.Removed, cfg.Extensions[0].AllowRemoved)
+	}
+
+	cfg, err = loadConfig(writeConfig(t, `{"removed": "warn", "extensions": [{"id": "a.b", "allowRemoved": true}]}`))
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Removed != removedWarn || !cfg.Extensions[0].AllowRemoved {
+		t.Errorf("removed %q, allowRemoved %v; want warn, true", cfg.Removed, cfg.Extensions[0].AllowRemoved)
+	}
+}
+
 func TestLoadConfigPruneFalse(t *testing.T) {
 	cfg, err := loadConfig(writeConfig(t, `{"prune": false, "extensions": ["a.b"]}`))
 	if err != nil {
@@ -105,6 +123,8 @@ func TestLoadConfigSchemaRejects(t *testing.T) {
 		"partial engine":    `{"extensions": ["a.b"], "engine": "1.95"}`,
 		"engine range":      `{"extensions": ["a.b"], "engine": "^1.95.0"}`,
 		"bad dependencies":  `{"extensions": ["a.b"], "dependencies": "fetch"}`,
+		"bad removed mode":  `{"extensions": ["a.b"], "removed": "purge"}`,
+		"non-bool allow":    `{"extensions": [{"id": "a.b", "allowRemoved": "yes"}]}`,
 	}
 	for name, content := range bad {
 		if _, err := loadConfig(writeConfig(t, content)); err == nil {

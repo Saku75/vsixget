@@ -41,6 +41,8 @@ type task struct {
 	err      error
 
 	ok       bool            // finished without error
+	blocked  bool            // refused as removed for cause; its mirrored files get purged
+	warnings []string        // remarks to print once the run is over
 	keep     map[string]bool // lowercased filenames that must survive pruning
 	requires []string        // extension IDs the resolved version depends on
 	bundles  []string        // extension IDs it includes as an extension pack
@@ -127,6 +129,21 @@ func (t *task) finish(err error) {
 	}
 	t.status = statusDone
 	t.ok = true
+}
+
+// block fails the task because the extension was removed for cause, and marks
+// its mirrored files for purging.
+func (t *task) block(rm removal) {
+	t.mu.Lock()
+	t.blocked = true
+	t.mu.Unlock()
+	t.finish(fmt.Errorf("%s — not mirrored", rm))
+}
+
+func (t *task) warn(msg string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.warnings = append(t.warnings, msg)
 }
 
 func (t *task) finished() bool {

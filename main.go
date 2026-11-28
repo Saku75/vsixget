@@ -46,7 +46,9 @@ longer match the config (old versions, dropped platforms) are then removed.
 
 Optional config settings resolve versions for a specific VS Code release
 ("engine") and control the reporting of required extensions that the config
-does not list ("dependencies").
+does not list ("dependencies"). Extensions that Microsoft removed from the
+marketplace for cause, such as malware, are refused and their mirrored files
+deleted unless "removed" says otherwise.
 
 With -check nothing is written: vsixget reports what a run would download
 and prune, and exits with status 3 if the output directory is out of date.
@@ -128,6 +130,8 @@ type runEnv struct {
 	ui        *ui
 	platforms []string       // config default, for extensions that set none
 	engine    *engineVersion // VS Code release to resolve versions for; nil for none
+	removed   removedList    // extensions removed from the marketplace; nil when not consulted
+	block     bool           // refuse extensions removed for cause, rather than only warn
 	check     bool
 	existing  []string // .vsix files present when the run started
 }
@@ -180,8 +184,13 @@ func run(ctx context.Context, cfg *config, o options) int {
 		ui:        u,
 		platforms: cfg.Platforms,
 		engine:    cfg.Engine,
+		block:     cfg.Removed != removedWarn,
 		check:     o.check,
 		existing:  listVSIX(root),
+	}
+	var removedErr error
+	if cfg.Removed != removedIgnore {
+		env.removed, removedErr = fetchRemovedList(ctx, env.query)
 	}
 	u.start()
 
@@ -211,6 +220,20 @@ func run(ctx context.Context, cfg *config, o options) int {
 		}
 	}
 
+	// Files of extensions blocked as removed for cause go regardless of the
+	// prune setting: keeping them is exactly what blocking is there to prevent.
+	var purged []string
+	if root != nil && ctx.Err() == nil {
+		purged = purgeBlocked(root, tasks, o.check)
+		verb := "purged"
+		if o.check {
+			verb = "would purge"
+		}
+		for _, name := range purged {
+			fmt.Printf("%s %s\n", verb, name)
+		}
+	}
+
 	var fresh, upToDate, failed int
 	for _, t := range tasks {
 		fresh += t.fresh
@@ -219,6 +242,22 @@ func run(ctx context.Context, cfg *config, o options) int {
 			failed++
 			fmt.Fprintf(os.Stderr, "error: %s: %v\n", t.id, t.err)
 		}
+	}
+	checkSkipped := removedErr != nil && ctx.Err() == nil
+	if checkSkipped {
+		label := "error"
+		if cfg.Removed == removedWarn {
+			label = "warning"
+		}
+		fmt.Fprintf(os.Stderr, "%s: check for removed extensions skipped: %v (set \"removed\": \"ignore\" to run without it)\n", label, removedErr)
+	}
+	for _, t := range tasks {
+		for _, w := range t.warnings {
+			fmt.Fprintln(os.Stderr, "warning:", w)
+		}
+	}
+	for _, stray := range strayRemoved(root, cfg, env.removed) {
+		fmt.Fprintln(os.Stderr, "warning:", stray)
 	}
 	var missing []string
 	if cfg.Dependencies != dependenciesIgnore {
@@ -231,17 +270,23 @@ func run(ctx context.Context, cfg *config, o options) int {
 			fmt.Fprintf(os.Stderr, "%s: %s\n", label, m)
 		}
 	}
+	format := "\n%d extension(s): %d file(s) downloaded, %d up to date, %d failed, %d pruned"
+	purgedFormat := ", %d purged"
 	if o.check {
-		fmt.Printf("\n%d extension(s): %d file(s) to download, %d up to date, %d failed, %d to prune\n",
-			len(tasks), fresh, upToDate, failed, len(pruned))
-	} else {
-		fmt.Printf("\n%d extension(s): %d file(s) downloaded, %d up to date, %d failed, %d pruned\n",
-			len(tasks), fresh, upToDate, failed, len(pruned))
+		format = "\n%d extension(s): %d file(s) to download, %d up to date, %d failed, %d to prune"
+		purgedFormat = ", %d to purge"
 	}
+	summary := fmt.Sprintf(format, len(tasks), fresh, upToDate, failed, len(pruned))
+	if len(purged) > 0 {
+		summary += fmt.Sprintf(purgedFormat, len(purged))
+	}
+	fmt.Println(summary)
 	switch {
 	case failed > 0 || ctx.Err() != nil:
 		return exitFailed
 	case cfg.Dependencies == dependenciesError && len(missing) > 0:
+		return exitFailed
+	case checkSkipped && cfg.Removed != removedWarn:
 		return exitFailed
 	case o.check && (fresh > 0 || len(pruned) > 0):
 		return exitOutdated
@@ -260,9 +305,21 @@ func (env *runEnv) processTask(ctx context.Context, spec extensionSpec, t *task)
 		env.ui.logf("%s: %v — retrying (%d/%d)", spec.ID, err, attempt+1, maxAttempts)
 	}
 
+	rm, listed := env.removed.lookup(spec.ID)
+	if listed && rm.flagged() && !spec.AllowRemoved {
+		if env.block {
+			t.block(rm)
+			return
+		}
+		t.warn(fmt.Sprintf("%s is listed as %s", spec.ID, rm))
+	}
+
 	t.setQuerying()
 	ext, err := queryExtension(ctx, env.query, spec.ID, onRetry)
 	if err != nil {
+		if listed && errors.Is(err, errNotFound) {
+			err = fmt.Errorf("%w; it was removed on %s (%s)", err, rm.date, rm.reason)
+		}
 		t.finish(err)
 		return
 	}
