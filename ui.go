@@ -29,12 +29,14 @@ type task struct {
 	id       string // config ID, replaced by the marketplace's canonical casing
 	status   taskStatus
 	detail   string // what is being downloaded right now, e.g. "linux-x64 1.2.3"
+	note     string // temporary remark shown in place of progress, e.g. a pending retry
 	done     int64  // bytes received of the current file
 	total    int64  // size of the current file, -1 when unknown
-	fresh    int    // files newly downloaded
+	fresh    int    // files newly downloaded; in check mode, files that would be
 	upToDate int    // files already present
 	bytes    int64  // bytes downloaded in total
 	version  string // resolved version
+	prev     string // version mirrored before this run, when the run replaces it
 	err      error
 
 	ok   bool            // finished without error
@@ -56,6 +58,13 @@ func (t *task) setCanonical(id string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.id = id
+	t.note = ""
+}
+
+func (t *task) setResolved(version, prev string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.version, t.prev = version, prev
 }
 
 func (t *task) startFile(platform, version string) {
@@ -63,6 +72,7 @@ func (t *task) startFile(platform, version string) {
 	defer t.mu.Unlock()
 	t.status = statusDownloading
 	t.detail = platform + " " + version
+	t.note = ""
 	t.done, t.total = 0, -1
 }
 
@@ -70,6 +80,14 @@ func (t *task) progress(done, total int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.done, t.total = done, total
+	t.note = ""
+}
+
+// setRetry notes that attempt failed and another one follows.
+func (t *task) setRetry(attempt int, err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.note = fmt.Sprintf("%v — retrying (%d/%d)", err, attempt+1, maxAttempts)
 }
 
 func (t *task) fileDone(size int64, fresh bool) {
@@ -89,10 +107,10 @@ func (t *task) addKeep(name string) {
 	t.keep[strings.ToLower(name)] = true
 }
 
-func (t *task) finish(version string, err error) {
+func (t *task) finish(err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.version = version
+	t.note = ""
 	if err != nil {
 		t.status = statusFailed
 		t.err = err
@@ -109,33 +127,47 @@ func (t *task) finished() bool {
 }
 
 // render builds the task's single display line (without trailing newline).
-func (t *task) render(frame rune, idWidth int) string {
+// In check mode nothing is downloaded, so fresh counts pending files.
+func (t *task) render(frame rune, idWidth int, check bool) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	id := fmt.Sprintf("%-*s", idWidth, t.id)
 	switch t.status {
 	case statusQuerying:
-		return fmt.Sprintf(" %s %s %s", color("36", string(frame)), id, dim(t.detail))
+		detail := t.detail
+		if t.note != "" {
+			detail = t.note
+		}
+		return fmt.Sprintf(" %s %s %s", color("36", string(frame)), id, dim(detail))
 	case statusDownloading:
 		var p string
-		if t.total > 0 {
+		switch {
+		case t.note != "":
+			p = dim(t.note)
+		case t.total > 0:
 			pct := int(float64(t.done) / float64(t.total) * 100)
 			p = fmt.Sprintf("%s %3d%% %s / %s", bar(t.done, t.total, 22), pct, formatBytes(t.done), formatBytes(t.total))
-		} else {
+		default:
 			p = formatBytes(t.done)
 		}
 		return fmt.Sprintf(" %s %s %s %s", color("36", string(frame)), id, t.detail, p)
 	case statusDone:
-		var summary string
-		switch {
-		case t.fresh == 0:
-			summary = fmt.Sprintf("%s up to date", t.version)
-		case t.upToDate > 0:
-			summary = fmt.Sprintf("%s downloaded %d file(s) (%s), %d up to date", t.version, t.fresh, formatBytes(t.bytes), t.upToDate)
-		default:
-			summary = fmt.Sprintf("%s downloaded %d file(s) (%s)", t.version, t.fresh, formatBytes(t.bytes))
+		version := t.version
+		if t.prev != "" {
+			version = t.prev + " → " + t.version
 		}
-		return fmt.Sprintf(" %s %s %s", color("32", "✔"), id, summary)
+		symbol, summary := color("32", "✔"), version+" up to date"
+		switch {
+		case t.fresh > 0 && check:
+			symbol = color("33", "↓")
+			summary = fmt.Sprintf("%s would download %d file(s)", version, t.fresh)
+		case t.fresh > 0:
+			summary = fmt.Sprintf("%s downloaded %d file(s) (%s)", version, t.fresh, formatBytes(t.bytes))
+		}
+		if t.fresh > 0 && t.upToDate > 0 {
+			summary += fmt.Sprintf(", %d up to date", t.upToDate)
+		}
+		return fmt.Sprintf(" %s %s %s", symbol, id, summary)
 	case statusFailed:
 		return fmt.Sprintf(" %s %s %s", color("31", "✘"), id, t.err)
 	default:
@@ -148,6 +180,7 @@ func (t *task) render(frame rune, idWidth int) string {
 type ui struct {
 	tasks []*task
 	plain bool
+	check bool // check mode: report what a run would do
 	out   *os.File
 	mu    sync.Mutex
 	drawn bool
@@ -173,11 +206,12 @@ func uiCapable() bool {
 	return term.IsTerminal(int(os.Stdout.Fd())) && os.Getenv("TERM") != "dumb"
 }
 
-func newUI(tasks []*task, plain bool) *ui {
+func newUI(tasks []*task, plain, check bool) *ui {
 	colorEnabled = !plain && os.Getenv("NO_COLOR") == ""
 	return &ui{
 		tasks: tasks,
 		plain: plain,
+		check: check,
 		out:   os.Stdout,
 		stop:  make(chan struct{}),
 		done:  make(chan struct{}),
@@ -236,9 +270,10 @@ func (u *ui) redraw() {
 	idWidth := 0
 	finished := 0
 	for _, t := range u.tasks {
-		if n := len([]rune(t.id)); n > idWidth {
-			idWidth = n
-		}
+		t.mu.Lock()
+		n := len([]rune(t.id))
+		t.mu.Unlock()
+		idWidth = max(idWidth, n)
 		if t.finished() {
 			finished++
 		}
@@ -249,10 +284,14 @@ func (u *ui) redraw() {
 	if u.drawn {
 		fmt.Fprintf(&b, "\x1b[%dA", len(u.tasks)+1) // back up over header + rows
 	}
-	header := fmt.Sprintf("[+] Fetching %d extension(s) %d/%d", len(u.tasks), finished, len(u.tasks))
+	verb := "Fetching"
+	if u.check {
+		verb = "Checking"
+	}
+	header := fmt.Sprintf("[+] %s %d extension(s) %d/%d", verb, len(u.tasks), finished, len(u.tasks))
 	b.WriteString("\x1b[2K" + fitLine(header, width) + "\n")
 	for _, t := range u.tasks {
-		b.WriteString("\x1b[2K" + fitLine(t.render(frame, idWidth), width) + "\n")
+		b.WriteString("\x1b[2K" + fitLine(t.render(frame, idWidth, u.check), width) + "\n")
 	}
 	fmt.Fprint(u.out, b.String())
 	u.drawn = true

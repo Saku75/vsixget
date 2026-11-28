@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeMarketplace serves an extensionquery endpoint and VSIX assets shaped
@@ -125,27 +126,24 @@ func fakeMarketplace(t *testing.T) *httptest.Server {
 		}`, srv.URL)
 	})
 
-	mux.HandleFunc("/cdn/uni/2.0.0/"+vsixAssetType, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "universal-bytes")
-	})
-	mux.HandleFunc("/cdn/uni/2.1.0/"+vsixAssetType, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "prerelease-bytes")
-	})
+	serve := func(path, marker string) {
+		mux.HandleFunc(path+"/"+vsixAssetType, func(w http.ResponseWriter, r *http.Request) {
+			w.Write(vsixBytes(t, marker))
+		})
+	}
+	serve("/cdn/uni/2.0.0", "universal")
+	serve("/cdn/uni/2.1.0", "prerelease")
+	serve("/cdn/migrated-linux/3.0.0", "migrated-linux")
+	serve("/cdn/migrated-win32/3.0.0", "migrated-win32")
 	mux.HandleFunc("/fallback/2.0.0/"+vsixAssetType, func(w http.ResponseWriter, r *http.Request) {
 		if got := r.URL.Query().Get("targetPlatform"); got != "linux-x64" {
 			t.Errorf("fallback download targetPlatform = %q, want linux-x64", got)
 		}
-		fmt.Fprint(w, "linux-fallback-bytes")
-	})
-	mux.HandleFunc("/cdn/migrated-linux/3.0.0/"+vsixAssetType, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "migrated-linux-bytes")
-	})
-	mux.HandleFunc("/cdn/migrated-win32/3.0.0/"+vsixAssetType, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "migrated-win32-bytes")
+		w.Write(vsixBytes(t, "linux-fallback"))
 	})
 	mux.HandleFunc("/cdn/migrated-old-universal/1.4.1/"+vsixAssetType, func(w http.ResponseWriter, r *http.Request) {
 		t.Error("obsolete universal build of a migrated extension was downloaded")
-		fmt.Fprint(w, "obsolete-universal-bytes")
+		w.Write(vsixBytes(t, "obsolete-universal"))
 	})
 
 	srv = httptest.NewTLSServer(mux)
@@ -153,21 +151,34 @@ func fakeMarketplace(t *testing.T) *httptest.Server {
 	return srv
 }
 
-// runTask runs processTask against the fake marketplace in plain-output mode
-// and returns the finished task for inspection.
+// runTask runs one extension through processTask against the fake
+// marketplace, in plain-output mode, and returns the finished task.
 func runTask(t *testing.T, srv *httptest.Server, spec extensionSpec, platforms []string, outDir string) *task {
 	t.Helper()
-	oldURL := queryURL
-	queryURL = srv.URL + "/_apis/public/gallery/extensionquery"
-	t.Cleanup(func() { queryURL = oldURL })
-
+	useFake(t, srv)
 	if spec.Version == "" {
 		spec.Version = versionLatest
 	}
 	tk := newTask(spec.ID)
-	u := newUI([]*task{tk}, true)
-	processTask(context.Background(), srv.Client(), srv.Client(), spec, platforms, openRoot(t, outDir), tk, u)
+	root := openRoot(t, outDir)
+	env := &runEnv{
+		query:     newHTTPClient(time.Minute),
+		dl:        newHTTPClient(time.Minute),
+		root:      root,
+		ui:        newUI([]*task{tk}, true, false),
+		platforms: platforms,
+		existing:  listVSIX(root),
+	}
+	env.processTask(context.Background(), spec, tk)
 	return tk
+}
+
+func testConfig(ids ...string) *config {
+	cfg := &config{Platforms: defaultPlatforms}
+	for _, id := range ids {
+		cfg.Extensions = append(cfg.Extensions, extensionSpec{ID: id, Version: versionLatest})
+	}
+	return cfg
 }
 
 func TestProcessEndToEnd(t *testing.T) {
@@ -178,13 +189,13 @@ func TestProcessEndToEnd(t *testing.T) {
 	if !tk.ok {
 		t.Fatalf("task failed: %v", tk.err)
 	}
-	if tk.fresh != 2 || tk.upToDate != 0 || tk.version != "2.0.0" {
-		t.Errorf("task = fresh %d, upToDate %d, version %q; want 2, 0, 2.0.0", tk.fresh, tk.upToDate, tk.version)
+	if tk.fresh != 2 || tk.upToDate != 0 || tk.version != "2.0.0" || tk.prev != "" {
+		t.Errorf("task = fresh %d, upToDate %d, version %q, prev %q; want 2, 0, 2.0.0, none", tk.fresh, tk.upToDate, tk.version, tk.prev)
 	}
 	// Universal build downloaded from the CDN URL, named with the publisher's
 	// canonical casing; linux-x64 via the fallback URL after the CDN 404.
-	assertFile(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0.vsix"), "universal-bytes")
-	assertFile(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0@linux-x64.vsix"), "linux-fallback-bytes")
+	assertVSIX(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0.vsix"), "universal")
+	assertVSIX(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0@linux-x64.vsix"), "linux-fallback")
 	if entries, _ := os.ReadDir(outDir); len(entries) != 2 {
 		t.Errorf("output dir has %d entries, want 2 (no .part leftovers)", len(entries))
 	}
@@ -193,6 +204,20 @@ func TestProcessEndToEnd(t *testing.T) {
 	tk = runTask(t, srv, extensionSpec{ID: "test-pub.test-ext"}, defaultPlatforms, outDir)
 	if !tk.ok || tk.fresh != 0 || tk.upToDate != 2 {
 		t.Errorf("second run = ok %v, fresh %d, upToDate %d; want ok, 0, 2", tk.ok, tk.fresh, tk.upToDate)
+	}
+}
+
+func TestProcessReportsUpgrade(t *testing.T) {
+	srv := fakeMarketplace(t)
+	outDir := t.TempDir()
+	writeFiles(t, outDir, "Test-Pub.test-ext-1.9.0.vsix", "Test-Pub.test-ext-1.10.0@linux-x64.vsix")
+
+	tk := runTask(t, srv, extensionSpec{ID: "test-pub.test-ext"}, defaultPlatforms, outDir)
+	if !tk.ok {
+		t.Fatalf("task failed: %v", tk.err)
+	}
+	if tk.prev != "1.10.0" || tk.version != "2.0.0" {
+		t.Errorf("upgrade = %q → %q, want 1.10.0 → 2.0.0", tk.prev, tk.version)
 	}
 }
 
@@ -207,7 +232,7 @@ func TestProcessPrerelease(t *testing.T) {
 	if tk.version != "2.1.0" {
 		t.Errorf("version = %q, want the 2.1.0 pre-release", tk.version)
 	}
-	assertFile(t, filepath.Join(outDir, "Test-Pub.test-ext-2.1.0.vsix"), "prerelease-bytes")
+	assertVSIX(t, filepath.Join(outDir, "Test-Pub.test-ext-2.1.0.vsix"), "prerelease")
 }
 
 func TestProcessExactVersion(t *testing.T) {
@@ -218,7 +243,7 @@ func TestProcessExactVersion(t *testing.T) {
 	if !tk.ok {
 		t.Fatalf("task failed: %v", tk.err)
 	}
-	assertFile(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0@linux-x64.vsix"), "linux-fallback-bytes")
+	assertVSIX(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0@linux-x64.vsix"), "linux-fallback")
 
 	tk = runTask(t, srv, extensionSpec{ID: "test-pub.test-ext", Version: "9.9.9"}, defaultPlatforms, t.TempDir())
 	if tk.ok || tk.err == nil || !strings.Contains(tk.err.Error(), "not published") {
@@ -240,8 +265,8 @@ func TestProcessMigratedExtension(t *testing.T) {
 	if tk.fresh != 2 {
 		t.Errorf("fresh = %d, want 2", tk.fresh)
 	}
-	assertFile(t, filepath.Join(outDir, "Test-Pub.migrated-3.0.0@linux-x64.vsix"), "migrated-linux-bytes")
-	assertFile(t, filepath.Join(outDir, "Test-Pub.migrated-3.0.0@win32-x64.vsix"), "migrated-win32-bytes")
+	assertVSIX(t, filepath.Join(outDir, "Test-Pub.migrated-3.0.0@linux-x64.vsix"), "migrated-linux")
+	assertVSIX(t, filepath.Join(outDir, "Test-Pub.migrated-3.0.0@win32-x64.vsix"), "migrated-win32")
 	if _, err := os.Stat(filepath.Join(outDir, "Test-Pub.migrated-1.4.1.vsix")); err == nil {
 		t.Error("obsolete universal .vsix was written")
 	}
@@ -281,14 +306,73 @@ func TestProcessNotFound(t *testing.T) {
 	}
 }
 
-func assertFile(t *testing.T, path, content string) {
-	t.Helper()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Errorf("expected file missing: %v", err)
-		return
+// TestRunCheckMode walks a mirror through its life: a check never writes and
+// signals an out-of-date directory with its own exit code; a real run brings
+// the directory in line, including pruning.
+func TestRunCheckMode(t *testing.T) {
+	srv := fakeMarketplace(t)
+	useFake(t, srv)
+	ctx := context.Background()
+	outDir := filepath.Join(t.TempDir(), "mirror") // does not exist yet
+	cfg := testConfig("test-pub.test-ext", "test-pub.migrated")
+	opts := options{outDir: outDir, jobs: 2, plain: true, prune: true}
+	check := opts
+	check.check = true
+
+	if code := run(ctx, cfg, check); code != exitOutdated {
+		t.Errorf("check of an empty mirror: exit %d, want %d", code, exitOutdated)
 	}
-	if string(b) != content {
-		t.Errorf("%s content = %q, want %q", filepath.Base(path), b, content)
+	if _, err := os.Stat(outDir); err == nil {
+		t.Fatal("check created the output directory")
 	}
+
+	if code := run(ctx, cfg, opts); code != exitOK {
+		t.Fatalf("fetch: exit %d, want %d", code, exitOK)
+	}
+	if entries, _ := os.ReadDir(outDir); len(entries) != 4 {
+		t.Errorf("mirror has %d files after fetching, want 4", len(entries))
+	}
+	if code := run(ctx, cfg, check); code != exitOK {
+		t.Errorf("check of an up-to-date mirror: exit %d, want %d", code, exitOK)
+	}
+
+	// An outdated file of a listed extension makes the mirror out of date;
+	// the check reports it without deleting, the next run prunes it.
+	writeFiles(t, outDir, "Test-Pub.test-ext-1.0.0.vsix")
+	if code := run(ctx, cfg, check); code != exitOutdated {
+		t.Errorf("check with a stale file: exit %d, want %d", code, exitOutdated)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "Test-Pub.test-ext-1.0.0.vsix")); err != nil {
+		t.Error("check pruned a file")
+	}
+	if code := run(ctx, cfg, opts); code != exitOK {
+		t.Errorf("fetch with a stale file: exit %d, want %d", code, exitOK)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "Test-Pub.test-ext-1.0.0.vsix")); err == nil {
+		t.Error("stale file survived a pruning run")
+	}
+
+	// With pruning disabled the stale file is neither removed nor counted.
+	writeFiles(t, outDir, "Test-Pub.test-ext-1.0.0.vsix")
+	noPrune := check
+	noPrune.prune = false
+	if code := run(ctx, cfg, noPrune); code != exitOK {
+		t.Errorf("check with pruning disabled: exit %d, want %d", code, exitOK)
+	}
+}
+
+func TestRunReportsFailure(t *testing.T) {
+	srv := fakeMarketplace(t)
+	useFake(t, srv)
+	outDir := t.TempDir()
+	cfg := testConfig("test-pub.test-ext", "no-such.extension")
+
+	for _, check := range []bool{false, true} {
+		code := run(context.Background(), cfg, options{outDir: outDir, jobs: 2, plain: true, prune: true, check: check})
+		if code != exitFailed {
+			t.Errorf("run with a missing extension (check=%v): exit %d, want %d", check, code, exitFailed)
+		}
+	}
+	// The healthy extension was still fetched.
+	assertVSIX(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0.vsix"), "universal")
 }

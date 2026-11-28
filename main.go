@@ -20,6 +20,13 @@ import (
 // version is stamped at build time via -ldflags "-X main.version=...".
 var version = "dev"
 
+// Exit codes. 2 is left to usage errors, as the flag package reports them.
+const (
+	exitOK       = 0
+	exitFailed   = 1 // an extension failed, or the run was interrupted
+	exitOutdated = 3 // -check only: the output directory is not up to date
+)
+
 func usage() {
 	fmt.Fprintf(flag.CommandLine.Output(), `vsixget %s - download VSIX packages from the Visual Studio Code Marketplace.
 
@@ -37,17 +44,31 @@ target platform it is published for at that version; files already present
 are kept. Unless pruning is disabled, files of listed extensions that no
 longer match the config (old versions, dropped platforms) are then removed.
 
+With -check nothing is written: vsixget reports what a run would download
+and prune, and exits with status 3 if the output directory is out of date.
+
 Flags:
 `, version)
 	flag.PrintDefaults()
 }
 
+// options are the settings of one run that do not come from the config file.
+type options struct {
+	outDir string
+	jobs   int
+	plain  bool
+	prune  bool
+	check  bool
+}
+
 func main() {
-	outDir := flag.String("o", ".", "directory to download .vsix files into")
+	var o options
+	flag.StringVar(&o.outDir, "o", ".", "directory to download .vsix files into")
 	platformsFlag := flag.String("platforms", "", "comma-separated target platforms, overriding the config default\n(\"universal\" is the platform-independent build; unknown names are rejected)")
-	jobs := flag.Int("j", 4, "number of extensions to fetch in parallel (1-16)")
-	plain := flag.Bool("plain", false, "plain line-by-line output instead of the live progress view")
+	flag.IntVar(&o.jobs, "j", 4, "number of extensions to fetch in parallel (1-16)")
+	flag.BoolVar(&o.plain, "plain", false, "plain line-by-line output instead of the live progress view")
 	pruneFlag := flag.Bool("prune", true, "remove outdated files of listed extensions after fetching\n(overrides the config \"prune\" setting when given)")
+	flag.BoolVar(&o.check, "check", false, "report what a run would download and prune without writing anything;\nexits with status 3 if the output directory is out of date")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Usage = usage
 	flag.Parse()
@@ -73,7 +94,7 @@ func main() {
 	}
 
 	// CLI overrides apply only when the flag was actually given.
-	prune := cfg.pruneEnabled()
+	o.prune = cfg.pruneEnabled()
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "platforms":
@@ -83,57 +104,104 @@ func main() {
 			}
 			cfg.Platforms = platforms
 		case "prune":
-			prune = *pruneFlag
+			o.prune = *pruneFlag
 		}
 	})
-	if *jobs < 1 || *jobs > 16 {
+	if o.jobs < 1 || o.jobs > 16 {
 		fatal(errors.New("-j must be between 1 and 16"))
 	}
 
-	if err := os.MkdirAll(*outDir, 0o755); err != nil {
-		fatal(err)
-	}
-	// All file operations go through an os.Root, so nothing — not even
-	// hostile marketplace metadata — can touch paths outside the output dir.
-	root, err := os.OpenRoot(*outDir)
-	if err != nil {
-		fatal(err)
-	}
-	defer root.Close()
-	sweepPartFiles(root)
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	code := run(ctx, cfg, o)
+	stop()
+	os.Exit(code)
+}
+
+// runEnv is what every task of one run shares.
+type runEnv struct {
+	query, dl *http.Client
+	root      *os.Root // output directory; nil only for a check when it does not exist yet
+	ui        *ui
+	platforms []string // config default, for extensions that set none
+	check     bool
+	existing  []string // .vsix files present when the run started
+}
+
+func (env *runEnv) exists(name string) bool {
+	if env.root == nil {
+		return false
+	}
+	_, err := env.root.Stat(name)
+	return err == nil
+}
+
+// run executes one fetch (or check) of the whole config and returns the
+// process exit code.
+func run(ctx context.Context, cfg *config, o options) int {
+	var root *os.Root
+	var err error
+	if o.check {
+		// A check must not create anything; a missing directory simply means
+		// every file is still to be downloaded.
+		root, err = os.OpenRoot(o.outDir)
+		if errors.Is(err, fs.ErrNotExist) {
+			root, err = nil, nil
+		}
+	} else if err = os.MkdirAll(o.outDir, 0o755); err == nil {
+		// All file operations go through an os.Root, so nothing — not even
+		// hostile marketplace metadata — can touch paths outside the output dir.
+		root, err = os.OpenRoot(o.outDir)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return exitFailed
+	}
+	if root != nil {
+		defer root.Close()
+		if !o.check {
+			sweepPartFiles(root)
+		}
+	}
 
 	tasks := make([]*task, len(cfg.Extensions))
 	for i, e := range cfg.Extensions {
 		tasks[i] = newTask(e.ID)
 	}
-	u := newUI(tasks, *plain || !uiCapable())
+	u := newUI(tasks, o.plain || !uiCapable(), o.check)
+	env := &runEnv{
+		query:     newHTTPClient(2 * time.Minute),
+		dl:        newHTTPClient(15 * time.Minute),
+		root:      root,
+		ui:        u,
+		platforms: cfg.Platforms,
+		check:     o.check,
+		existing:  listVSIX(root),
+	}
 	u.start()
 
-	queryClient := newHTTPClient(2 * time.Minute)
-	dlClient := newHTTPClient(15 * time.Minute)
-
-	sem := make(chan struct{}, *jobs)
+	sem := make(chan struct{}, o.jobs)
 	var wg sync.WaitGroup
 	for i, e := range cfg.Extensions {
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			processTask(ctx, queryClient, dlClient, e, cfg.Platforms, root, tasks[i], u)
+			env.processTask(ctx, e, tasks[i])
 		})
 	}
 	wg.Wait()
 	u.finish()
 
-	var removed []string
-	if prune && ctx.Err() == nil {
-		if removed, err = pruneOutput(root, tasks); err != nil {
+	var pruned []string
+	if o.prune && root != nil && ctx.Err() == nil {
+		if pruned, err = pruneOutput(root, tasks, o.check); err != nil {
 			fmt.Fprintln(os.Stderr, "error: pruning:", err)
 		}
-		for _, name := range removed {
-			fmt.Printf("pruned %s\n", name)
+		verb := "pruned"
+		if o.check {
+			verb = "would prune"
+		}
+		for _, name := range pruned {
+			fmt.Printf("%s %s\n", verb, name)
 		}
 	}
 
@@ -146,46 +214,67 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error: %s: %v\n", t.id, t.err)
 		}
 	}
-	fmt.Printf("\n%d extension(s): %d file(s) downloaded, %d up to date, %d failed, %d pruned\n",
-		len(tasks), fresh, upToDate, failed, len(removed))
-	if failed > 0 || ctx.Err() != nil {
-		os.Exit(1)
+	if o.check {
+		fmt.Printf("\n%d extension(s): %d file(s) to download, %d up to date, %d failed, %d to prune\n",
+			len(tasks), fresh, upToDate, failed, len(pruned))
+	} else {
+		fmt.Printf("\n%d extension(s): %d file(s) downloaded, %d up to date, %d failed, %d pruned\n",
+			len(tasks), fresh, upToDate, failed, len(pruned))
 	}
+	switch {
+	case failed > 0 || ctx.Err() != nil:
+		return exitFailed
+	case o.check && (fresh > 0 || len(pruned) > 0):
+		return exitOutdated
+	}
+	return exitOK
 }
 
 // processTask fetches one extension: resolve its version, then download every
 // requested platform build published at that version. Platforms without a
 // build at that version — including ones the extension stopped publishing —
-// are skipped; it is an error only when nothing matches at all.
-func processTask(ctx context.Context, qc, dl *http.Client, spec extensionSpec, fallbackPlatforms []string, root *os.Root, t *task, u *ui) {
+// are skipped; it is an error only when nothing matches at all. In check mode
+// missing files are counted instead of downloaded.
+func (env *runEnv) processTask(ctx context.Context, spec extensionSpec, t *task) {
+	onRetry := func(attempt int, err error) {
+		t.setRetry(attempt, err)
+		env.ui.logf("%s: %v — retrying (%d/%d)", spec.ID, err, attempt+1, maxAttempts)
+	}
+
 	t.setQuerying()
-	ext, err := queryExtension(ctx, qc, spec.ID)
+	ext, err := queryExtension(ctx, env.query, spec.ID, onRetry)
 	if err != nil {
-		t.finish("", err)
+		t.finish(err)
 		return
 	}
 	canonical := ext.Publisher.PublisherName + "." + ext.ExtensionName
 	// The response is untrusted input; its fields end up in filesystem paths.
 	if !validID(canonical) {
-		t.finish("", fmt.Errorf("marketplace returned a suspicious extension identity %q", canonical))
+		t.finish(fmt.Errorf("marketplace returned a suspicious extension identity %q", canonical))
 		return
 	}
 	t.setCanonical(canonical)
 
 	anchor, err := anchorVersion(ext.Versions, spec.Version)
 	if err != nil {
-		t.finish("", err)
+		t.finish(err)
 		return
 	}
-	platforms := spec.Platforms
-	if len(platforms) == 0 {
-		platforms = fallbackPlatforms
+	prev := previousVersion(env.existing, canonical, anchor)
+	t.setResolved(anchor, prev)
+	was := ""
+	if prev != "" {
+		was = ", was " + prev
 	}
 
+	platforms := spec.Platforms
+	if len(platforms) == 0 {
+		platforms = env.platforms
+	}
 	matched := 0
 	for _, p := range platforms {
 		if err := ctx.Err(); err != nil {
-			t.finish(anchor, err)
+			t.finish(err)
 			return
 		}
 		v, ok := pick(ext.Versions, p, anchor)
@@ -195,29 +284,34 @@ func processTask(ctx context.Context, qc, dl *http.Client, spec extensionSpec, f
 		matched++
 		name := fileName(canonical, v.Version, p)
 		if strings.ContainsAny(name, `/\`) {
-			t.finish(anchor, fmt.Errorf("refusing suspicious file name %q built from marketplace metadata", name))
+			t.finish(fmt.Errorf("refusing suspicious file name %q built from marketplace metadata", name))
 			return
 		}
 		t.addKeep(name)
-		if st, err := root.Stat(name); err == nil {
-			t.fileDone(st.Size(), false)
-			u.logf("%-44s %-10s %s (up to date)", canonical, p, v.Version)
+		if env.exists(name) {
+			t.fileDone(0, false)
+			env.ui.logf("%-44s %-10s %s (up to date)", canonical, p, v.Version)
+			continue
+		}
+		if env.check {
+			t.fileDone(0, true)
+			env.ui.logf("%-44s %-10s %s (would download%s)", canonical, p, v.Version, was)
 			continue
 		}
 		t.startFile(p, v.Version)
-		n, err := download(ctx, dl, downloadURLs(v), root, name, t.progress)
+		n, err := download(ctx, env.dl, downloadURLs(v), env.root, name, t.progress, onRetry)
 		if err != nil {
-			t.finish(anchor, fmt.Errorf("%s %s: %w", p, v.Version, err))
+			t.finish(fmt.Errorf("%s %s: %w", p, v.Version, err))
 			return
 		}
 		t.fileDone(n, true)
-		u.logf("%-44s %-10s %s (%s)", canonical, p, v.Version, formatBytes(n))
+		env.ui.logf("%-44s %-10s %s (%s%s)", canonical, p, v.Version, formatBytes(n), was)
 	}
 	if matched == 0 {
-		t.finish(anchor, fmt.Errorf("version %s is not published for any of: %s", anchor, strings.Join(platforms, ", ")))
+		t.finish(fmt.Errorf("version %s is not published for any of: %s", anchor, strings.Join(platforms, ", ")))
 		return
 	}
-	t.finish(anchor, nil)
+	t.finish(nil)
 }
 
 // sweepPartFiles removes temp files stranded by interrupted or killed earlier

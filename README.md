@@ -28,10 +28,35 @@ vsixget [flags] [config-file]
 | `-platforms <list>` | from config | Comma-separated target platforms, overriding the config default |
 | `-plain` | | Plain line-by-line output instead of the live progress view |
 | `-prune` | from config | `-prune=false` keeps outdated files for this run |
+| `-check` | | Report what a run would download and prune, without writing anything |
 | `-version` | | Print the version and exit |
 
 The live progress view is used when stdout is a terminal; redirected output,
 CI, and `-plain` get simple line-by-line logging. Colors respect `NO_COLOR`.
+When a run replaces an older mirrored version, the output says so
+(`golang.go 0.48.0 → 0.49.1`).
+
+### Check mode and exit status
+
+`vsixget -check` resolves every extension and reports what a real run would
+download and prune — without creating, downloading, or deleting anything. It
+makes a cheap "are there updates?" probe for cron jobs and CI:
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | Success; with `-check`: the output directory is up to date |
+| `1` | At least one extension failed, or the run was interrupted |
+| `2` | Usage error |
+| `3` | `-check` only: the output directory is out of date |
+
+### Reliability
+
+Requests that fail transiently — rate limits, server errors, timeouts,
+dropped connections — are retried up to three times with exponential backoff
+(honoring `Retry-After`) before the fallback download URL is tried. Every
+download is verified to be a VSIX package before it gets its final name, so
+an interrupted transfer or an error page served with status 200 by a proxy
+or CDN never ends up in the mirror as a broken `.vsix`.
 
 ## Configuration
 

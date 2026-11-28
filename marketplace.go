@@ -94,13 +94,18 @@ type property struct {
 	Value string `json:"value"`
 }
 
-func (v extVersion) preRelease() bool {
+// property returns the value of a version property, or "" when absent.
+func (v extVersion) property(key string) string {
 	for _, p := range v.Properties {
-		if p.Key == preReleaseKey && strings.EqualFold(p.Value, "true") {
-			return true
+		if p.Key == key {
+			return p.Value
 		}
 	}
-	return false
+	return ""
+}
+
+func (v extVersion) preRelease() bool {
+	return strings.EqualFold(v.property(preReleaseKey), "true")
 }
 
 func (v extVersion) platform() string {
@@ -204,7 +209,15 @@ func parsePlatforms(s string) ([]string, error) {
 	return platforms, nil
 }
 
-func queryExtension(ctx context.Context, c *http.Client, id string) (*extension, error) {
+// queryExtension looks an extension up on the marketplace, retrying transient
+// failures.
+func queryExtension(ctx context.Context, c *http.Client, id string, onRetry retryFunc) (*extension, error) {
+	return withRetry(ctx, onRetry, func() (*extension, error) {
+		return queryOnce(ctx, c, id)
+	})
+}
+
+func queryOnce(ctx context.Context, c *http.Client, id string) (*extension, error) {
 	body, err := json.Marshal(queryRequest{
 		Filters: []queryFilter{{
 			Criteria: []queryCriterion{
@@ -232,7 +245,7 @@ func queryExtension(ctx context.Context, c *http.Client, id string) (*extension,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("marketplace query failed: %s", resp.Status)
+		return nil, newStatusError("marketplace query", resp)
 	}
 	var qr queryResponse
 	// Cap the decode so a hostile or broken endpoint cannot OOM the process;

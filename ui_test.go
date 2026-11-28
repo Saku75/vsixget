@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -52,21 +53,53 @@ func TestFitLine(t *testing.T) {
 func TestTaskRenderStates(t *testing.T) {
 	colorEnabled = false
 	tk := newTask("pub.ext")
-	if got := tk.render('⠋', 10); !strings.Contains(got, "waiting") {
-		t.Errorf("pending render = %q", got)
+	expect := func(what string, check bool, parts ...string) {
+		t.Helper()
+		got := tk.render('⠋', 10, check)
+		for _, p := range parts {
+			if !strings.Contains(got, p) {
+				t.Errorf("%s render = %q, want it to contain %q", what, got, p)
+			}
+		}
 	}
+
+	expect("pending", false, "waiting")
 	tk.setQuerying()
-	if got := tk.render('⠋', 10); !strings.Contains(got, "querying") {
-		t.Errorf("querying render = %q", got)
-	}
+	expect("querying", false, "querying")
+	tk.setRetry(1, errors.New("marketplace query failed: 503 Service Unavailable"))
+	expect("query retry", false, "503", "retrying (2/3)")
+
+	tk.setCanonical("Pub.Ext")
+	tk.setResolved("1.2.3", "1.0.0")
 	tk.startFile("linux-x64", "1.2.3")
 	tk.progress(50, 100)
-	if got := tk.render('⠋', 10); !strings.Contains(got, "linux-x64 1.2.3") || !strings.Contains(got, "50%") {
-		t.Errorf("downloading render = %q", got)
-	}
+	expect("downloading", false, "linux-x64 1.2.3", "50%")
+	tk.setRetry(2, errors.New("download failed: 502 Bad Gateway"))
+	expect("download retry", false, "linux-x64 1.2.3", "502", "retrying (3/3)")
+	tk.progress(10, 100)
+	expect("progress clears the retry note", false, "10%")
+
 	tk.fileDone(100, true)
-	tk.finish("1.2.3", nil)
-	if got := tk.render('⠋', 10); !strings.Contains(got, "✔") || !strings.Contains(got, "1.2.3") {
-		t.Errorf("done render = %q", got)
+	tk.finish(nil)
+	expect("done", false, "✔", "1.0.0 → 1.2.3", "downloaded 1 file(s)")
+	expect("check", true, "↓", "1.0.0 → 1.2.3", "would download 1 file(s)")
+}
+
+func TestTaskRenderUpToDateAndFailed(t *testing.T) {
+	colorEnabled = false
+	tk := newTask("pub.ext")
+	tk.setResolved("1.2.3", "")
+	tk.fileDone(0, false)
+	tk.finish(nil)
+	for _, check := range []bool{false, true} {
+		if got := tk.render('⠋', 10, check); !strings.Contains(got, "✔") || !strings.Contains(got, "1.2.3 up to date") {
+			t.Errorf("up-to-date render (check=%v) = %q", check, got)
+		}
+	}
+
+	failed := newTask("pub.ext")
+	failed.finish(errors.New("not found on the marketplace"))
+	if got := failed.render('⠋', 10, false); !strings.Contains(got, "✘") || !strings.Contains(got, "not found") {
+		t.Errorf("failed render = %q", got)
 	}
 }
