@@ -37,10 +37,13 @@ type task struct {
 	bytes    int64  // bytes downloaded in total
 	version  string // resolved version
 	prev     string // version mirrored before this run, when the run replaces it
+	heldBack string // newer version passed over because the configured engine cannot install it
 	err      error
 
-	ok   bool            // finished without error
-	keep map[string]bool // lowercased filenames that must survive pruning
+	ok       bool            // finished without error
+	keep     map[string]bool // lowercased filenames that must survive pruning
+	requires []string        // extension IDs the resolved version depends on
+	bundles  []string        // extension IDs it includes as an extension pack
 }
 
 func newTask(id string) *task {
@@ -61,10 +64,16 @@ func (t *task) setCanonical(id string) {
 	t.note = ""
 }
 
-func (t *task) setResolved(version, prev string) {
+func (t *task) setResolved(version, prev, heldBack string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.version, t.prev = version, prev
+	t.version, t.prev, t.heldBack = version, prev, heldBack
+}
+
+func (t *task) setDependencies(requires, bundles []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.requires, t.bundles = requires, bundles
 }
 
 func (t *task) startFile(platform, version string) {
@@ -166,6 +175,9 @@ func (t *task) render(frame rune, idWidth int, check bool) string {
 		}
 		if t.fresh > 0 && t.upToDate > 0 {
 			summary += fmt.Sprintf(", %d up to date", t.upToDate)
+		}
+		if t.heldBack != "" {
+			summary += dim(fmt.Sprintf(" (%s needs a newer VS Code)", t.heldBack))
 		}
 		return fmt.Sprintf(" %s %s %s", symbol, id, summary)
 	case statusFailed:

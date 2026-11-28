@@ -70,7 +70,7 @@ func TestTaskRenderStates(t *testing.T) {
 	expect("query retry", false, "503", "retrying (2/3)")
 
 	tk.setCanonical("Pub.Ext")
-	tk.setResolved("1.2.3", "1.0.0")
+	tk.setResolved("1.2.3", "1.0.0", "")
 	tk.startFile("linux-x64", "1.2.3")
 	tk.progress(50, 100)
 	expect("downloading", false, "linux-x64 1.2.3", "50%")
@@ -88,13 +88,21 @@ func TestTaskRenderStates(t *testing.T) {
 func TestTaskRenderUpToDateAndFailed(t *testing.T) {
 	colorEnabled = false
 	tk := newTask("pub.ext")
-	tk.setResolved("1.2.3", "")
+	tk.setResolved("1.2.3", "", "")
 	tk.fileDone(0, false)
 	tk.finish(nil)
 	for _, check := range []bool{false, true} {
 		if got := tk.render('⠋', 10, check); !strings.Contains(got, "✔") || !strings.Contains(got, "1.2.3 up to date") {
 			t.Errorf("up-to-date render (check=%v) = %q", check, got)
 		}
+	}
+
+	held := newTask("pub.ext")
+	held.setResolved("1.2.3", "", "2.0.0")
+	held.fileDone(0, false)
+	held.finish(nil)
+	if got := held.render('⠋', 10, false); !strings.Contains(got, "1.2.3 up to date") || !strings.Contains(got, "2.0.0 needs a newer VS Code") {
+		t.Errorf("held-back render = %q", got)
 	}
 
 	failed := newTask("pub.ext")

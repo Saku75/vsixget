@@ -62,6 +62,27 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadConfigEngineAndDependencies(t *testing.T) {
+	cfg, err := loadConfig(writeConfig(t, `{"engine": "1.95.2", "dependencies": "error", "extensions": ["a.b"]}`))
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Engine == nil || *cfg.Engine != (engineVersion{1, 95, 2}) {
+		t.Errorf("engine = %v, want 1.95.2", cfg.Engine)
+	}
+	if cfg.Dependencies != dependenciesError {
+		t.Errorf("dependencies = %q, want error", cfg.Dependencies)
+	}
+
+	cfg, err = loadConfig(writeConfig(t, `{"extensions": ["a.b"]}`))
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Engine != nil || cfg.Dependencies != dependenciesWarn {
+		t.Errorf("defaults = engine %v, dependencies %q; want none, warn", cfg.Engine, cfg.Dependencies)
+	}
+}
+
 func TestLoadConfigPruneFalse(t *testing.T) {
 	cfg, err := loadConfig(writeConfig(t, `{"prune": false, "extensions": ["a.b"]}`))
 	if err != nil {
@@ -81,6 +102,9 @@ func TestLoadConfigSchemaRejects(t *testing.T) {
 		"unknown field":     `{"extensions": ["a.b"], "bogus": 1}`,
 		"missing id":        `{"extensions": [{"version": "latest"}]}`,
 		"non-bool prune":    `{"extensions": ["a.b"], "prune": "yes"}`,
+		"partial engine":    `{"extensions": ["a.b"], "engine": "1.95"}`,
+		"engine range":      `{"extensions": ["a.b"], "engine": "^1.95.0"}`,
+		"bad dependencies":  `{"extensions": ["a.b"], "dependencies": "fetch"}`,
 	}
 	for name, content := range bad {
 		if _, err := loadConfig(writeConfig(t, content)); err == nil {

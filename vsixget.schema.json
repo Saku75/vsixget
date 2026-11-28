@@ -20,6 +20,17 @@
       "default": true,
       "description": "After fetching, remove files of listed extensions that no longer match the configuration (old versions, dropped platforms). Files of extensions that failed to fetch, or that are not listed, are never touched."
     },
+    "engine": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "description": "VS Code version the mirrored extensions must be installable on, e.g. \"1.95.2\". When set, \"latest\" and \"prerelease\" resolve to the newest version whose engines.vscode requirement that VS Code release satisfies — as VS Code itself would — and an exact version that it cannot install is an error. Leave unset to always take the newest version."
+    },
+    "dependencies": {
+      "type": "string",
+      "enum": ["warn", "ignore", "error"],
+      "default": "warn",
+      "description": "What to do when a listed extension depends on, or is an extension pack including, an extension that is not listed: \"warn\" reports it, \"ignore\" stays silent, \"error\" additionally fails the run."
+    },
     "extensions": {
       "type": "array",
       "minItems": 1,

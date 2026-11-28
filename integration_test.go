@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,13 +16,15 @@ import (
 
 // fakeMarketplace serves an extensionquery endpoint and VSIX assets shaped
 // like the real gallery API, over TLS since vsixget refuses plain-http asset
-// URLs. Three extensions are published:
+// URLs. Four extensions are published:
 //   - Test-Pub.test-ext: universal 2.1.0 pre-release, universal 2.0.0 stable,
 //     and a linux-x64 2.0.0 stable whose CDN asset is broken so the fallback
 //     URL must be used.
 //   - Test-Pub.migrated: went platform-specific — linux-x64/win32-x64 3.0.0
 //     stables plus an obsolete universal 1.4.1 stable that must NOT be picked.
 //   - Test-Pub.no-urls: a stable version entry carrying no asset URLs.
+//   - Test-Pub.engine: 3.0.0 needing VS Code ^1.100.0, and 2.5.0 needing
+//     ^1.90.0 that depends on Test-Pub.test-ext, vscode.git, and Other.missing.
 func fakeMarketplace(t *testing.T) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -85,6 +88,32 @@ func fakeMarketplace(t *testing.T) *httptest.Server {
 				}]
 			}`)
 			return
+		case strings.EqualFold(id, "test-pub.engine"):
+			fmt.Fprintf(w, `{
+				"results": [{
+					"extensions": [{
+						"publisher": {"publisherName": "Test-Pub"},
+						"extensionName": "engine",
+						"versions": [
+							{
+								"version": "3.0.0",
+								"properties": [{"key": "Microsoft.VisualStudio.Code.Engine", "value": "^1.100.0"}],
+								"assetUri": "%[1]s/cdn/engine/3.0.0"
+							},
+							{
+								"version": "2.5.0",
+								"properties": [
+									{"key": "Microsoft.VisualStudio.Code.Engine", "value": "^1.90.0"},
+									{"key": "Microsoft.VisualStudio.Code.ExtensionDependencies", "value": "Test-Pub.test-ext,vscode.git,Other.missing"},
+									{"key": "Microsoft.VisualStudio.Code.ExtensionPack", "value": ""}
+								],
+								"assetUri": "%[1]s/cdn/engine/2.5.0"
+							}
+						]
+					}]
+				}]
+			}`, srv.URL)
+			return
 		case !strings.EqualFold(id, "test-pub.test-ext"):
 			fmt.Fprint(w, `{"results":[{"extensions":[]}]}`)
 			return
@@ -135,6 +164,8 @@ func fakeMarketplace(t *testing.T) *httptest.Server {
 	serve("/cdn/uni/2.1.0", "prerelease")
 	serve("/cdn/migrated-linux/3.0.0", "migrated-linux")
 	serve("/cdn/migrated-win32/3.0.0", "migrated-win32")
+	serve("/cdn/engine/3.0.0", "engine-3.0")
+	serve("/cdn/engine/2.5.0", "engine-2.5")
 	mux.HandleFunc("/fallback/2.0.0/"+vsixAssetType, func(w http.ResponseWriter, r *http.Request) {
 		if got := r.URL.Query().Get("targetPlatform"); got != "linux-x64" {
 			t.Errorf("fallback download targetPlatform = %q, want linux-x64", got)
@@ -155,6 +186,12 @@ func fakeMarketplace(t *testing.T) *httptest.Server {
 // marketplace, in plain-output mode, and returns the finished task.
 func runTask(t *testing.T, srv *httptest.Server, spec extensionSpec, platforms []string, outDir string) *task {
 	t.Helper()
+	return runTaskFor(t, srv, spec, platforms, outDir, nil)
+}
+
+// runTaskFor is runTask resolving versions for a given VS Code release.
+func runTaskFor(t *testing.T, srv *httptest.Server, spec extensionSpec, platforms []string, outDir string, engine *engineVersion) *task {
+	t.Helper()
 	useFake(t, srv)
 	if spec.Version == "" {
 		spec.Version = versionLatest
@@ -167,6 +204,7 @@ func runTask(t *testing.T, srv *httptest.Server, spec extensionSpec, platforms [
 		root:      root,
 		ui:        newUI([]*task{tk}, true, false),
 		platforms: platforms,
+		engine:    engine,
 		existing:  listVSIX(root),
 	}
 	env.processTask(context.Background(), spec, tk)
@@ -303,6 +341,72 @@ func TestProcessNotFound(t *testing.T) {
 	tk := runTask(t, srv, extensionSpec{ID: "no-such.extension"}, defaultPlatforms, t.TempDir())
 	if tk.ok || tk.err == nil || !strings.Contains(tk.err.Error(), "not found") {
 		t.Errorf("err = %v, want not-found error", tk.err)
+	}
+}
+
+func TestProcessEnginePinning(t *testing.T) {
+	srv := fakeMarketplace(t)
+	spec := extensionSpec{ID: "test-pub.engine"}
+	platforms := []string{universal}
+
+	// Without an engine the newest version wins.
+	tk := runTask(t, srv, spec, platforms, t.TempDir())
+	if !tk.ok || tk.version != "3.0.0" || tk.heldBack != "" {
+		t.Errorf("no engine: ok %v, version %q, held back %q; want 3.0.0, nothing held back (%v)", tk.ok, tk.version, tk.heldBack, tk.err)
+	}
+
+	// For VS Code 1.95.2 the newest installable version is 2.5.0.
+	engine := engineVersion{1, 95, 2}
+	outDir := t.TempDir()
+	tk = runTaskFor(t, srv, spec, platforms, outDir, &engine)
+	if !tk.ok || tk.version != "2.5.0" || tk.heldBack != "3.0.0" {
+		t.Fatalf("engine 1.95.2: ok %v, version %q, held back %q; want 2.5.0 held back from 3.0.0 (%v)", tk.ok, tk.version, tk.heldBack, tk.err)
+	}
+	assertVSIX(t, filepath.Join(outDir, "Test-Pub.engine-2.5.0.vsix"), "engine-2.5")
+	if want := []string{"Test-Pub.test-ext", "vscode.git", "Other.missing"}; !slices.Equal(tk.requires, want) {
+		t.Errorf("requires = %v, want %v", tk.requires, want)
+	}
+
+	// An exact pin the engine cannot install is refused, not mirrored.
+	pinned := extensionSpec{ID: "test-pub.engine", Version: "3.0.0"}
+	outDir = t.TempDir()
+	tk = runTaskFor(t, srv, pinned, platforms, outDir, &engine)
+	if tk.ok || tk.err == nil || !strings.Contains(tk.err.Error(), "requires VS Code ^1.100.0") {
+		t.Errorf("uninstallable pin: err = %v, want an engine error", tk.err)
+	}
+	if entries, _ := os.ReadDir(outDir); len(entries) != 0 {
+		t.Errorf("uninstallable pin still wrote %d file(s)", len(entries))
+	}
+}
+
+func TestRunDependencyModes(t *testing.T) {
+	srv := fakeMarketplace(t)
+	useFake(t, srv)
+	ctx := context.Background()
+	engine := engineVersion{1, 95, 2}
+	opts := func() options { return options{outDir: t.TempDir(), jobs: 1, plain: true, prune: true} }
+
+	// 2.5.0 depends on two extensions that are not listed (vscode.git is
+	// built in and does not count).
+	cfg := testConfig("test-pub.engine")
+	cfg.Engine = &engine
+	for mode, want := range map[string]int{
+		"":                 exitOK, // unset behaves like warn
+		dependenciesWarn:   exitOK,
+		dependenciesIgnore: exitOK,
+		dependenciesError:  exitFailed,
+	} {
+		cfg.Dependencies = mode
+		if code := run(ctx, cfg, opts()); code != want {
+			t.Errorf("dependencies %q with unlisted dependencies: exit %d, want %d", mode, code, want)
+		}
+	}
+
+	// 3.0.0 has no dependencies, so even "error" passes.
+	cfg = testConfig("test-pub.engine")
+	cfg.Dependencies = dependenciesError
+	if code := run(ctx, cfg, opts()); code != exitOK {
+		t.Errorf("dependencies error without dependencies: exit %d, want %d", code, exitOK)
 	}
 }
 

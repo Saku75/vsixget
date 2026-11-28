@@ -86,8 +86,14 @@ An extension is either a plain `"publisher.extension"` string or an object:
 | `version` | `"latest"` | `"latest"` (newest stable), `"prerelease"` (newest including pre-releases), or an exact version such as `"1.43.2"` |
 | `platforms` | top-level `platforms` | Target platforms for this extension only |
 
-Top-level `platforms` defaults to `["universal", "web", "linux-x64",
-"win32-x64"]` and `prune` to `true`.
+The top-level settings:
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `platforms` | `["universal", "web", "linux-x64", "win32-x64"]` | Target platforms for extensions that set none |
+| `prune` | `true` | Remove outdated files of listed extensions, see [Pruning](#pruning) |
+| `engine` | unset | VS Code version the mirror must be installable on, see [Engine pinning](#engine-pinning) |
+| `dependencies` | `"warn"` | `"warn"`, `"ignore"`, or `"error"`, see [Dependencies](#dependencies) |
 
 ### How versions are picked
 
@@ -109,6 +115,38 @@ Downloads are named like the marketplace does:
 golang.go-0.48.0.vsix
 rust-lang.rust-analyzer-0.4.2560@linux-x64.vsix
 ```
+
+### Engine pinning
+
+By default `"latest"` means the newest version there is — which may require a
+newer VS Code than the machines installing from your mirror run. Set
+`"engine"` to their VS Code version and vsixget resolves versions the way that
+release of VS Code would:
+
+```json
+{ "engine": "1.95.2", "extensions": ["ms-python.python"] }
+```
+
+`"latest"` and `"prerelease"` then pick the newest version whose
+`engines.vscode` requirement VS Code 1.95.2 satisfies, and the output notes
+when a newer one was passed over (`2.5.0 up to date (3.0.0 needs a newer VS
+Code)`). An exact version that this VS Code cannot install is an error rather
+than a file that would refuse to install later.
+
+### Dependencies
+
+An extension can require other extensions, or be an extension pack that
+installs several; installing from a mirror that lacks them stalls. vsixget
+reads these relations from the marketplace and reports every required or
+bundled extension that is missing from the config:
+
+```
+warning: ms-python.python depends on ms-python.debugpy, which is not in the config
+```
+
+Set `"dependencies"` to `"error"` to fail the run on such gaps (useful in CI),
+or to `"ignore"` to silence them. Extensions built into VS Code are never
+reported, and nothing is fetched that the config does not list.
 
 ### Pruning
 

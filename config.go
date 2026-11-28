@@ -23,10 +23,12 @@ const (
 )
 
 type config struct {
-	Schema     string          `json:"$schema,omitempty"`
-	Platforms  []string        `json:"platforms,omitempty"`
-	Prune      *bool           `json:"prune,omitempty"`
-	Extensions []extensionSpec `json:"extensions"`
+	Schema       string          `json:"$schema,omitempty"`
+	Platforms    []string        `json:"platforms,omitempty"`
+	Prune        *bool           `json:"prune,omitempty"`
+	Engine       *engineVersion  `json:"engine,omitempty"`       // VS Code release the mirror must be installable on
+	Dependencies string          `json:"dependencies,omitempty"` // warn (default), ignore, or error
+	Extensions   []extensionSpec `json:"extensions"`
 }
 
 func (c *config) pruneEnabled() bool { return c.Prune == nil || *c.Prune }
@@ -77,6 +79,9 @@ func loadConfig(path string) (*config, error) {
 	}
 	if len(cfg.Platforms) == 0 {
 		cfg.Platforms = defaultPlatforms
+	}
+	if cfg.Dependencies == "" {
+		cfg.Dependencies = dependenciesWarn
 	}
 	seen := make(map[string]int)
 	for i := range cfg.Extensions {

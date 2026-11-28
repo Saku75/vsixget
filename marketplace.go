@@ -20,8 +20,12 @@ const (
 	apiAccept     = "application/json;api-version=3.0-preview.1"
 	vsixAssetType = "Microsoft.VisualStudio.Services.VSIXPackage"
 
-	// Version property marking a pre-release version.
-	preReleaseKey = "Microsoft.VisualStudio.Code.PreRelease"
+	// Version properties: pre-release marker, engines.vscode constraint, and
+	// comma-separated IDs of required and bundled extensions.
+	preReleaseKey    = "Microsoft.VisualStudio.Code.PreRelease"
+	engineKey        = "Microsoft.VisualStudio.Code.Engine"
+	dependenciesKey  = "Microsoft.VisualStudio.Code.ExtensionDependencies"
+	extensionPackKey = "Microsoft.VisualStudio.Code.ExtensionPack"
 
 	// extensionquery criterion filter types.
 	filterExtensionName      = 7
@@ -117,28 +121,51 @@ func (v extVersion) platform() string {
 
 // anchorVersion resolves a configured version selector to a concrete version
 // string. The marketplace lists versions newest first, which is the ordering
-// contract VS Code's own gallery client relies on.
-func anchorVersion(versions []extVersion, want string) (string, error) {
+// contract VS Code's own gallery client relies on. With an engine, "latest"
+// and "prerelease" resolve to the newest version that VS Code release can
+// install — heldBack then names the newer version that was passed over — and
+// an exact pin must itself be installable.
+func anchorVersion(versions []extVersion, want string, engine *engineVersion) (anchor, heldBack string, err error) {
+	installable := func(v extVersion) bool {
+		return engine == nil || engineCompatible(v.property(engineKey), *engine)
+	}
 	switch want {
-	case "", versionLatest:
+	case "", versionLatest, versionPrerelease:
+		stableOnly := want != versionPrerelease
+		newest := ""
 		for _, v := range versions {
-			if !v.preRelease() {
-				return v.Version, nil
+			if stableOnly && v.preRelease() {
+				continue
+			}
+			if newest == "" {
+				newest = v.Version
+			}
+			if installable(v) {
+				if v.Version != newest {
+					heldBack = newest
+				}
+				return v.Version, heldBack, nil
 			}
 		}
-		return "", errors.New("has only pre-release versions")
-	case versionPrerelease:
-		if len(versions) == 0 {
-			return "", errors.New("has no published versions")
+		switch {
+		case newest != "":
+			return "", "", fmt.Errorf("no version is installable on VS Code %s (newest is %s)", engine, newest)
+		case stableOnly && len(versions) > 0:
+			return "", "", errors.New("has only pre-release versions")
 		}
-		return versions[0].Version, nil
+		return "", "", errors.New("has no published versions")
 	default:
 		for _, v := range versions {
-			if v.Version == want {
-				return want, nil
+			if v.Version != want {
+				continue
 			}
+			if !installable(v) {
+				return "", "", fmt.Errorf("version %s requires VS Code %s, which the configured engine %s does not satisfy",
+					want, v.property(engineKey), engine)
+			}
+			return want, "", nil
 		}
-		return "", fmt.Errorf("version %s is not published", want)
+		return "", "", fmt.Errorf("version %s is not published", want)
 	}
 }
 

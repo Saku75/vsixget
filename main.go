@@ -122,7 +122,8 @@ type runEnv struct {
 	query, dl *http.Client
 	root      *os.Root // output directory; nil only for a check when it does not exist yet
 	ui        *ui
-	platforms []string // config default, for extensions that set none
+	platforms []string       // config default, for extensions that set none
+	engine    *engineVersion // VS Code release to resolve versions for; nil for none
 	check     bool
 	existing  []string // .vsix files present when the run started
 }
@@ -174,6 +175,7 @@ func run(ctx context.Context, cfg *config, o options) int {
 		root:      root,
 		ui:        u,
 		platforms: cfg.Platforms,
+		engine:    cfg.Engine,
 		check:     o.check,
 		existing:  listVSIX(root),
 	}
@@ -214,6 +216,17 @@ func run(ctx context.Context, cfg *config, o options) int {
 			fmt.Fprintf(os.Stderr, "error: %s: %v\n", t.id, t.err)
 		}
 	}
+	var missing []string
+	if cfg.Dependencies != dependenciesIgnore {
+		missing = missingDependencies(cfg, tasks)
+		label := "warning"
+		if cfg.Dependencies == dependenciesError {
+			label = "error"
+		}
+		for _, m := range missing {
+			fmt.Fprintf(os.Stderr, "%s: %s\n", label, m)
+		}
+	}
 	if o.check {
 		fmt.Printf("\n%d extension(s): %d file(s) to download, %d up to date, %d failed, %d to prune\n",
 			len(tasks), fresh, upToDate, failed, len(pruned))
@@ -223,6 +236,8 @@ func run(ctx context.Context, cfg *config, o options) int {
 	}
 	switch {
 	case failed > 0 || ctx.Err() != nil:
+		return exitFailed
+	case cfg.Dependencies == dependenciesError && len(missing) > 0:
 		return exitFailed
 	case o.check && (fresh > 0 || len(pruned) > 0):
 		return exitOutdated
@@ -255,13 +270,16 @@ func (env *runEnv) processTask(ctx context.Context, spec extensionSpec, t *task)
 	}
 	t.setCanonical(canonical)
 
-	anchor, err := anchorVersion(ext.Versions, spec.Version)
+	anchor, heldBack, err := anchorVersion(ext.Versions, spec.Version, env.engine)
 	if err != nil {
 		t.finish(err)
 		return
 	}
 	prev := previousVersion(env.existing, canonical, anchor)
-	t.setResolved(anchor, prev)
+	t.setResolved(anchor, prev, heldBack)
+	if heldBack != "" {
+		env.ui.logf("%-44s held at %s: %s needs a newer VS Code than %s", canonical, anchor, heldBack, env.engine)
+	}
 	was := ""
 	if prev != "" {
 		was = ", was " + prev
@@ -280,6 +298,9 @@ func (env *runEnv) processTask(ctx context.Context, spec extensionSpec, t *task)
 		v, ok := pick(ext.Versions, p, anchor)
 		if !ok {
 			continue
+		}
+		if matched == 0 {
+			t.setDependencies(splitIDs(v.property(dependenciesKey)), splitIDs(v.property(extensionPackKey)))
 		}
 		matched++
 		name := fileName(canonical, v.Version, p)
