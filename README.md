@@ -1,45 +1,82 @@
 # vsixget
 
-A small, dependency-free Go tool that downloads `.vsix` packages from the
+A small Go tool that downloads `.vsix` packages from the
 [Visual Studio Code Marketplace](https://marketplace.visualstudio.com/vscode)
-for a list of extension IDs.
+for a configured list of extensions — in parallel, with a docker-compose-style
+live progress view, per-extension version pinning, and automatic pruning of
+outdated files.
+
+```
+[+] Fetching 5 extension(s) 2/5
+ ✔ Demo.alpha   2.0.0 downloaded 1 file(s) (2.9 MB)
+ ✔ Demo.beta    1.5.0 downloaded 2 file(s) (4.5 MB)
+ ⠧ Demo.gamma   universal 0.3.0-beta ━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌  32% 384.0 KB / 1.1 MB
+ ⠧ Demo.delta   universal 1.0.0 ━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌  11% 64.0 KB / 585.9 KB
+ · demo.missing waiting
+```
 
 ## Usage
 
 ```
-vsixget [flags] [extensions-file]
+vsixget [flags] [config-file]
 ```
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `-o <dir>` | `.` | Directory to download `.vsix` files into |
-| `-platforms <list>` | `universal,web,linux-x64,win32-x64` | Comma-separated target platforms to download when published |
+| `-j <n>` | `4` | Number of extensions to fetch in parallel (1–16) |
+| `-platforms <list>` | from config | Comma-separated target platforms, overriding the config default |
+| `-plain` | | Plain line-by-line output instead of the live progress view |
+| `-prune` | from config | `-prune=false` keeps outdated files for this run |
 | `-version` | | Print the version and exit |
 
-The extensions file (default `extensions.txt`) lists one extension ID per
-line, in the `publisher.extension` form shown on each extension's marketplace
-page. Blank lines and `#` comments are ignored:
+The live progress view is used when stdout is a terminal; redirected output,
+CI, and `-plain` get simple line-by-line logging. Colors respect `NO_COLOR`.
 
+## Configuration
+
+The config file (default `vsixget.json`) is JSON, validated against
+[`vsixget.schema.json`](vsixget.schema.json) — reference it via `$schema` to
+get completion and validation in your editor:
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/Saku75/vsixget/main/vsixget.schema.json",
+  "platforms": ["universal", "web", "linux-x64", "win32-x64"],
+  "prune": true,
+  "extensions": [
+    "editorconfig.editorconfig",
+    { "id": "rust-lang.rust-analyzer", "platforms": ["linux-x64", "win32-x64"] },
+    { "id": "ms-python.python", "version": "prerelease" },
+    { "id": "golang.go", "version": "0.48.0" }
+  ]
+}
 ```
-# Core tooling
-golang.go
-esbenp.prettier-vscode
 
-rust-lang.rust-analyzer  # platform-specific: linux-x64 and win32-x64 builds
-```
+An extension is either a plain `"publisher.extension"` string or an object:
 
-For every extension, vsixget determines the **latest stable version**
-(pre-releases are skipped) and downloads it for each requested target platform
-it is published for. Most extensions only publish a `universal` build, so that
-is all you get for them; platform-specific extensions such as
+| Field | Default | Description |
+| --- | --- | --- |
+| `id` | required | Extension ID as shown on its marketplace page |
+| `version` | `"latest"` | `"latest"` (newest stable), `"prerelease"` (newest including pre-releases), or an exact version such as `"1.43.2"` |
+| `platforms` | top-level `platforms` | Target platforms for this extension only |
+
+Top-level `platforms` defaults to `["universal", "web", "linux-x64",
+"win32-x64"]` and `prune` to `true`.
+
+### How versions are picked
+
+For each extension the configured version selector is resolved to one concrete
+version, which is then downloaded for every requested target platform it is
+published for. Most extensions only publish a `universal` build, so that is
+all you get for them; platform-specific extensions such as
 `rust-lang.rust-analyzer` yield one file per matching platform. A platform
-counts as published only if it has a build at that latest stable version — so
-platforms an extension stopped shipping (for example the years-old `universal`
-packages of extensions that later went platform-specific) are skipped rather
-than downloaded as if current, matching how VS Code itself resolves target
-platforms. Files that already exist in the output directory are skipped, so
-re-running only fetches what changed. It is an error only when an extension's
-latest stable version covers none of the requested platforms.
+counts as published only if it has a build at the resolved version — platforms
+an extension stopped shipping (for example the years-old `universal` packages
+of extensions that later went platform-specific) are skipped rather than
+downloaded as if current, matching how VS Code itself resolves target
+platforms. It is an error only when the resolved version covers none of the
+requested platforms.
 
 Downloads are named like the marketplace does:
 
@@ -48,22 +85,36 @@ golang.go-0.48.0.vsix
 rust-lang.rust-analyzer-0.4.2560@linux-x64.vsix
 ```
 
+### Pruning
+
+Files already present are never re-downloaded, and after a run vsixget removes
+files of **listed** extensions that no longer match the configuration: old
+versions, dropped platforms, and stale `.part` files. So the output directory
+always converges on exactly the configured state, without re-fetching
+everything. Files of extensions that failed to fetch, or that are not listed
+in the config at all, are never touched. Set `"prune": false` in the config
+(or pass `-prune=false`) to keep outdated files instead.
+
 ### Target platforms
 
 `universal` (the platform-independent build) plus the marketplace's target
 platform identifiers: `win32-x64`, `win32-arm64`, `win32-ia32`, `linux-x64`,
 `linux-arm64`, `linux-armhf`, `alpine-x64`, `alpine-arm64`, `darwin-x64`,
-`darwin-arm64`, and `web`. Anything else is rejected with an error, so a typo
-cannot silently shrink the mirror. Example:
+`darwin-arm64`, and `web`. Anything else is rejected — in the config by the
+schema, on the CLI with an error — so a typo cannot silently shrink the
+mirror.
 
-```
-vsixget -o ./vsix -platforms universal,darwin-arm64 extensions.txt
-```
+### Migrating from 0.1.x
+
+The plain-text `extensions.txt` list is replaced by the JSON config: each
+`publisher.extension` line becomes a string entry in `extensions`. The
+`-platforms` default and behavior are unchanged; pruning is new and on by
+default.
 
 ## Install
 
 Download a binary from the [releases page](https://github.com/Saku75/vsixget/releases),
-or build from source (Go 1.24+, no dependencies):
+or build from source (Go 1.27+):
 
 ```
 go build .

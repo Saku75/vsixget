@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Saku75/vsixget/main/vsixget.schema.json",
+  "title": "vsixget configuration",
+  "description": "Extensions to download from the Visual Studio Code Marketplace, and how to download them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["extensions"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Reference to this schema, for editor validation and completion."
+    },
+    "platforms": {
+      "$ref": "#/$defs/platforms",
+      "description": "Default target platforms, for extensions that do not set their own. Defaults to [\"universal\", \"web\", \"linux-x64\", \"win32-x64\"]."
+    },
+    "prune": {
+      "type": "boolean",
+      "default": true,
+      "description": "After fetching, remove files of listed extensions that no longer match the configuration (old versions, dropped platforms). Files of extensions that failed to fetch, or that are not listed, are never touched."
+    },
+    "extensions": {
+      "type": "array",
+      "minItems": 1,
+      "description": "The extensions to download.",
+      "items": { "$ref": "#/$defs/extension" }
+    }
+  },
+  "$defs": {
+    "extension": {
+      "oneOf": [
+        { "$ref": "#/$defs/id" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id"],
+          "properties": {
+            "id": { "$ref": "#/$defs/id" },
+            "version": { "$ref": "#/$defs/version" },
+            "platforms": {
+              "$ref": "#/$defs/platforms",
+              "description": "Target platforms for this extension, overriding the top-level default."
+            }
+          }
+        }
+      ]
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*\\.[A-Za-z0-9][A-Za-z0-9._-]*$",
+      "description": "Extension ID as publisher.extension, as shown on the extension's marketplace page."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(latest|prerelease|\\d+\\.\\d+\\.\\d+(\\.\\d+)?(-[0-9A-Za-z.-]+)?)$",
+      "default": "latest",
+      "description": "\"latest\" (newest stable, the default), \"prerelease\" (newest version including pre-releases), or an exact version such as \"1.43.2\"."
+    },
+    "platform": {
+      "type": "string",
+      "enum": [
+        "universal",
+        "web",
+        "win32-x64",
+        "win32-arm64",
+        "win32-ia32",
+        "linux-x64",
+        "linux-arm64",
+        "linux-armhf",
+        "alpine-x64",
+        "alpine-arm64",
+        "darwin-x64",
+        "darwin-arm64"
+      ],
+      "description": "A marketplace target platform; \"universal\" is the platform-independent build."
+    },
+    "platforms": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/platform" }
+    }
+  }
+}

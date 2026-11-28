@@ -1,0 +1,11 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Saku75/vsixget/main/vsixget.schema.json",
+  "platforms": ["universal", "web", "linux-x64", "win32-x64"],
+  "extensions": [
+    "editorconfig.editorconfig",
+    "esbenp.prettier-vscode",
+    { "id": "rust-lang.rust-analyzer", "platforms": ["linux-x64", "win32-x64"] },
+    { "id": "ms-python.python", "version": "prerelease" },
+    { "id": "golang.go", "version": "0.48.0" }
+  ]
+}

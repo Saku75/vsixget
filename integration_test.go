@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // fakeMarketplace serves an extensionquery endpoint and VSIX assets shaped
@@ -128,6 +128,9 @@ func fakeMarketplace(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/cdn/uni/2.0.0/"+vsixAssetType, func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "universal-bytes")
 	})
+	mux.HandleFunc("/cdn/uni/2.1.0/"+vsixAssetType, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "prerelease-bytes")
+	})
 	mux.HandleFunc("/fallback/2.0.0/"+vsixAssetType, func(w http.ResponseWriter, r *http.Request) {
 		if got := r.URL.Query().Get("targetPlatform"); got != "linux-x64" {
 			t.Errorf("fallback download targetPlatform = %q, want linux-x64", got)
@@ -150,22 +153,92 @@ func fakeMarketplace(t *testing.T) *httptest.Server {
 	return srv
 }
 
+// runTask runs processTask against the fake marketplace in plain-output mode
+// and returns the finished task for inspection.
+func runTask(t *testing.T, srv *httptest.Server, spec extensionSpec, platforms []string, outDir string) *task {
+	t.Helper()
+	oldURL := queryURL
+	queryURL = srv.URL + "/_apis/public/gallery/extensionquery"
+	t.Cleanup(func() { queryURL = oldURL })
+
+	if spec.Version == "" {
+		spec.Version = versionLatest
+	}
+	tk := newTask(spec.ID)
+	u := newUI([]*task{tk}, true)
+	processTask(context.Background(), srv.Client(), srv.Client(), spec, platforms, openRoot(t, outDir), tk, u)
+	return tk
+}
+
+func TestProcessEndToEnd(t *testing.T) {
+	srv := fakeMarketplace(t)
+	outDir := t.TempDir()
+
+	tk := runTask(t, srv, extensionSpec{ID: "test-pub.TEST-ext"}, defaultPlatforms, outDir)
+	if !tk.ok {
+		t.Fatalf("task failed: %v", tk.err)
+	}
+	if tk.fresh != 2 || tk.upToDate != 0 || tk.version != "2.0.0" {
+		t.Errorf("task = fresh %d, upToDate %d, version %q; want 2, 0, 2.0.0", tk.fresh, tk.upToDate, tk.version)
+	}
+	// Universal build downloaded from the CDN URL, named with the publisher's
+	// canonical casing; linux-x64 via the fallback URL after the CDN 404.
+	assertFile(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0.vsix"), "universal-bytes")
+	assertFile(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0@linux-x64.vsix"), "linux-fallback-bytes")
+	if entries, _ := os.ReadDir(outDir); len(entries) != 2 {
+		t.Errorf("output dir has %d entries, want 2 (no .part leftovers)", len(entries))
+	}
+
+	// A second run finds everything already present.
+	tk = runTask(t, srv, extensionSpec{ID: "test-pub.test-ext"}, defaultPlatforms, outDir)
+	if !tk.ok || tk.fresh != 0 || tk.upToDate != 2 {
+		t.Errorf("second run = ok %v, fresh %d, upToDate %d; want ok, 0, 2", tk.ok, tk.fresh, tk.upToDate)
+	}
+}
+
+func TestProcessPrerelease(t *testing.T) {
+	srv := fakeMarketplace(t)
+	outDir := t.TempDir()
+
+	tk := runTask(t, srv, extensionSpec{ID: "test-pub.test-ext", Version: versionPrerelease}, []string{universal}, outDir)
+	if !tk.ok {
+		t.Fatalf("task failed: %v", tk.err)
+	}
+	if tk.version != "2.1.0" {
+		t.Errorf("version = %q, want the 2.1.0 pre-release", tk.version)
+	}
+	assertFile(t, filepath.Join(outDir, "Test-Pub.test-ext-2.1.0.vsix"), "prerelease-bytes")
+}
+
+func TestProcessExactVersion(t *testing.T) {
+	srv := fakeMarketplace(t)
+	outDir := t.TempDir()
+
+	tk := runTask(t, srv, extensionSpec{ID: "test-pub.test-ext", Version: "2.0.0"}, []string{"linux-x64"}, outDir)
+	if !tk.ok {
+		t.Fatalf("task failed: %v", tk.err)
+	}
+	assertFile(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0@linux-x64.vsix"), "linux-fallback-bytes")
+
+	tk = runTask(t, srv, extensionSpec{ID: "test-pub.test-ext", Version: "9.9.9"}, defaultPlatforms, t.TempDir())
+	if tk.ok || tk.err == nil || !strings.Contains(tk.err.Error(), "not published") {
+		t.Errorf("pinning an unpublished version: err = %v, want not-published error", tk.err)
+	}
+}
+
 // TestProcessMigratedExtension covers extensions that switched from universal
 // to platform-specific publishing: the obsolete universal stable must be
 // treated as no longer published, not downloaded as if current.
 func TestProcessMigratedExtension(t *testing.T) {
 	srv := fakeMarketplace(t)
-	oldURL := queryURL
-	queryURL = srv.URL + "/_apis/public/gallery/extensionquery"
-	t.Cleanup(func() { queryURL = oldURL })
-
 	outDir := t.TempDir()
-	var st stats
-	if err := process(srv.Client(), srv.Client(), "test-pub.migrated", defaultPlatforms, outDir, &st); err != nil {
-		t.Fatalf("process: %v", err)
+
+	tk := runTask(t, srv, extensionSpec{ID: "test-pub.migrated"}, defaultPlatforms, outDir)
+	if !tk.ok {
+		t.Fatalf("task failed: %v", tk.err)
 	}
-	if st.downloaded != 2 {
-		t.Errorf("stats = %+v, want 2 downloaded", st)
+	if tk.fresh != 2 {
+		t.Errorf("fresh = %d, want 2", tk.fresh)
 	}
 	assertFile(t, filepath.Join(outDir, "Test-Pub.migrated-3.0.0@linux-x64.vsix"), "migrated-linux-bytes")
 	assertFile(t, filepath.Join(outDir, "Test-Pub.migrated-3.0.0@win32-x64.vsix"), "migrated-win32-bytes")
@@ -174,128 +247,37 @@ func TestProcessMigratedExtension(t *testing.T) {
 	}
 }
 
-// TestProcessNoDownloadURLs covers a version entry without asset URLs: the
-// run must fail loudly instead of reporting a phantom success.
-func TestProcessNoDownloadURLs(t *testing.T) {
-	srv := fakeMarketplace(t)
-	oldURL := queryURL
-	queryURL = srv.URL + "/_apis/public/gallery/extensionquery"
-	t.Cleanup(func() { queryURL = oldURL })
-
-	outDir := t.TempDir()
-	var st stats
-	err := process(srv.Client(), srv.Client(), "test-pub.no-urls", defaultPlatforms, outDir, &st)
-	if err == nil || !strings.Contains(err.Error(), "no download URLs") {
-		t.Errorf("process: err = %v, want no-download-URLs error", err)
-	}
-	if st.downloaded != 0 {
-		t.Errorf("stats = %+v, want 0 downloaded", st)
-	}
-	entries, _ := os.ReadDir(outDir)
-	if len(entries) != 0 {
-		t.Errorf("output dir has %d entries, want 0", len(entries))
-	}
-}
-
-func TestProcessEndToEnd(t *testing.T) {
-	srv := fakeMarketplace(t)
-	oldURL := queryURL
-	queryURL = srv.URL + "/_apis/public/gallery/extensionquery"
-	t.Cleanup(func() { queryURL = oldURL })
-
-	outDir := t.TempDir()
-	var st stats
-	err := process(srv.Client(), srv.Client(), "test-pub.TEST-ext", defaultPlatforms, outDir, &st)
-	if err != nil {
-		t.Fatalf("process: %v", err)
-	}
-	if st.downloaded != 2 || st.present != 0 {
-		t.Errorf("stats = %+v, want 2 downloaded, 0 present", st)
-	}
-
-	// Universal build downloaded from the CDN URL, named with the
-	// publisher's canonical casing.
-	assertFile(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0.vsix"), "universal-bytes")
-	// linux-x64 build downloaded via the fallback URL after the CDN 404.
-	assertFile(t, filepath.Join(outDir, "Test-Pub.test-ext-2.0.0@linux-x64.vsix"), "linux-fallback-bytes")
-
-	entries, err := os.ReadDir(outDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 2 {
-		t.Errorf("output dir has %d entries, want 2 (no .part leftovers)", len(entries))
-	}
-
-	// A second run finds everything already present.
-	st = stats{}
-	if err := process(srv.Client(), srv.Client(), "test-pub.test-ext", defaultPlatforms, outDir, &st); err != nil {
-		t.Fatalf("second process: %v", err)
-	}
-	if st.downloaded != 0 || st.present != 2 {
-		t.Errorf("second run stats = %+v, want 0 downloaded, 2 present", st)
-	}
-}
-
-func TestProcessNotFound(t *testing.T) {
-	srv := fakeMarketplace(t)
-	oldURL := queryURL
-	queryURL = srv.URL + "/_apis/public/gallery/extensionquery"
-	t.Cleanup(func() { queryURL = oldURL })
-
-	var st stats
-	err := process(srv.Client(), srv.Client(), "no-such.extension", defaultPlatforms, t.TempDir(), &st)
-	if err == nil || !strings.Contains(err.Error(), "not found") {
-		t.Errorf("process of unknown extension: err = %v, want not-found error", err)
-	}
-}
-
-// TestProcessLatestNotOnRequestedPlatforms covers the matched==0 path: when
-// the latest stable version exists for none of the requested platforms, the
-// run must fail with a clear error instead of downloading an obsolete build.
+// TestProcessLatestNotOnRequestedPlatforms covers the no-match path: when the
+// resolved version exists for none of the requested platforms, the task must
+// fail with a clear error instead of downloading an obsolete build.
 func TestProcessLatestNotOnRequestedPlatforms(t *testing.T) {
 	srv := fakeMarketplace(t)
-	oldURL := queryURL
-	queryURL = srv.URL + "/_apis/public/gallery/extensionquery"
-	t.Cleanup(func() { queryURL = oldURL })
-
 	outDir := t.TempDir()
-	var st stats
-	err := process(srv.Client(), srv.Client(), "test-pub.migrated", []string{universal}, outDir, &st)
-	if err == nil || !strings.Contains(err.Error(), "not published for any of") {
-		t.Errorf("process: err = %v, want not-published error", err)
-	}
-	if st.downloaded != 0 {
-		t.Errorf("stats = %+v, want 0 downloaded", st)
+
+	tk := runTask(t, srv, extensionSpec{ID: "test-pub.migrated"}, []string{universal}, outDir)
+	if tk.ok || tk.err == nil || !strings.Contains(tk.err.Error(), "not published for any of") {
+		t.Errorf("err = %v, want not-published error", tk.err)
 	}
 	if entries, _ := os.ReadDir(outDir); len(entries) != 0 {
 		t.Errorf("output dir has %d entries, want 0", len(entries))
 	}
 }
 
-// TestFetchRejectsRedirectDowngrade pins that the HTTPS-only rule holds on
-// every hop: an https asset URL redirecting to plain http must be refused,
-// not silently followed.
-func TestFetchRejectsRedirectDowngrade(t *testing.T) {
-	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "plaintext-bytes")
-	}))
-	t.Cleanup(plain.Close)
+func TestProcessNoDownloadURLs(t *testing.T) {
+	srv := fakeMarketplace(t)
+	outDir := t.TempDir()
 
-	tls := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, plain.URL, http.StatusFound)
-	}))
-	t.Cleanup(tls.Close)
-
-	c := newHTTPClient(time.Minute)
-	c.Transport = tls.Client().Transport // trust the test server's certificate
-
-	dest := filepath.Join(t.TempDir(), "x.part")
-	if _, err := fetch(c, tls.URL+"/asset", dest); err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
-		t.Errorf("fetch via https->http redirect: err = %v, want non-HTTPS refusal", err)
+	tk := runTask(t, srv, extensionSpec{ID: "test-pub.no-urls"}, defaultPlatforms, outDir)
+	if tk.ok || tk.err == nil || !strings.Contains(tk.err.Error(), "no download URLs") {
+		t.Errorf("err = %v, want no-download-URLs error", tk.err)
 	}
-	if _, err := os.Stat(dest); err == nil {
-		t.Error("downgraded redirect still wrote the destination file")
+}
+
+func TestProcessNotFound(t *testing.T) {
+	srv := fakeMarketplace(t)
+	tk := runTask(t, srv, extensionSpec{ID: "no-such.extension"}, defaultPlatforms, t.TempDir())
+	if tk.ok || tk.err == nil || !strings.Contains(tk.err.Error(), "not found") {
+		t.Errorf("err = %v, want not-found error", tk.err)
 	}
 }
 

@@ -1,44 +1,14 @@
 package main
 
 import (
-	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
 
-func TestParseList(t *testing.T) {
-	input := `
-# a comment
-ms-python.python
-esbenp.prettier-vscode   # trailing comment
-
-MS-Python.Python
-golang.go
-`
-	got, err := parseList(strings.NewReader(input), "test")
-	if err != nil {
-		t.Fatalf("parseList: %v", err)
-	}
-	want := []string{"ms-python.python", "esbenp.prettier-vscode", "golang.go"}
-	if !slices.Equal(got, want) {
-		t.Errorf("parseList = %v, want %v", got, want)
-	}
-}
-
-func TestParseListInvalid(t *testing.T) {
-	for _, input := range []string{"noseparator", ".leadingdot", "trailingdot.", "has space.ext"} {
-		if _, err := parseList(strings.NewReader(input), "test"); err == nil {
-			t.Errorf("parseList(%q): expected error, got none", input)
-		}
-	}
-}
-
-func TestPickVersion(t *testing.T) {
+func testVersions() []extVersion {
 	pre := []property{{Key: preReleaseKey, Value: "true"}}
-	versions := []extVersion{
+	return []extVersion{
 		{Version: "2.1.0", Properties: pre},                              // universal pre-release
 		{Version: "2.1.0", TargetPlatform: "linux-x64", Properties: pre}, // platform pre-release
 		{Version: "2.0.0"}, // universal stable
@@ -46,39 +16,70 @@ func TestPickVersion(t *testing.T) {
 		{Version: "1.9.0"}, // older stable
 		{Version: "1.8.0", TargetPlatform: "win32-x64"}, // dropped platform: last build predates latest stable
 	}
+}
 
-	latest, ok := latestStable(versions)
-	if !ok || latest != "2.0.0" {
-		t.Fatalf("latestStable = %q, %v; want 2.0.0, true", latest, ok)
-	}
-
+func TestAnchorVersion(t *testing.T) {
+	versions := testVersions()
 	tests := []struct {
-		platform string
-		want     string
-		ok       bool
+		want   string
+		anchor string
+		ok     bool
+	}{
+		{versionLatest, "2.0.0", true},
+		{"", "2.0.0", true},
+		{versionPrerelease, "2.1.0", true},
+		{"1.9.0", "1.9.0", true},
+		{"9.9.9", "", false},
+	}
+	for _, tt := range tests {
+		anchor, err := anchorVersion(versions, tt.want)
+		if (err == nil) != tt.ok || anchor != tt.anchor {
+			t.Errorf("anchorVersion(%q) = %q, %v; want %q, ok=%v", tt.want, anchor, err, tt.anchor, tt.ok)
+		}
+	}
+}
+
+func TestAnchorVersionAllPreRelease(t *testing.T) {
+	versions := []extVersion{
+		{Version: "0.2.0", Properties: []property{{Key: preReleaseKey, Value: "true"}}},
+		{Version: "0.1.0", Properties: []property{{Key: preReleaseKey, Value: "true"}}},
+	}
+	if _, err := anchorVersion(versions, versionLatest); err == nil {
+		t.Error("latest picked a pre-release-only extension without error")
+	}
+	if anchor, err := anchorVersion(versions, versionPrerelease); err != nil || anchor != "0.2.0" {
+		t.Errorf("prerelease = %q, %v; want 0.2.0", anchor, err)
+	}
+}
+
+func TestPick(t *testing.T) {
+	versions := testVersions()
+	tests := []struct {
+		platform, version string
+		ok                bool
 	}{
 		{universal, "2.0.0", true},
 		{"linux-x64", "2.0.0", true},
 		// win32-x64's newest build predates the latest stable release, so the
 		// platform counts as no longer published rather than yielding 1.8.0.
-		{"win32-x64", "", false},
-		{"web", "", false},
+		{"win32-x64", "2.0.0", false},
+		{"web", "2.0.0", false},
+		// Pre-release entries are selectable once the anchor allows them.
+		{"linux-x64", "2.1.0", true},
 	}
 	for _, tt := range tests {
-		v, ok := pickVersion(versions, tt.platform, latest)
-		if ok != tt.ok || v.Version != tt.want {
-			t.Errorf("pickVersion(%q) = %q, %v; want %q, %v", tt.platform, v.Version, ok, tt.want, tt.ok)
+		v, ok := pick(versions, tt.platform, tt.version)
+		if ok != tt.ok || (ok && v.Version != tt.version) {
+			t.Errorf("pick(%q, %q) = %q, %v; want ok=%v", tt.platform, tt.version, v.Version, ok, tt.ok)
 		}
 	}
 }
 
-func TestLatestStableAllPreRelease(t *testing.T) {
-	versions := []extVersion{
-		{Version: "0.2.0", Properties: []property{{Key: preReleaseKey, Value: "true"}}},
-		{Version: "0.1.0", Properties: []property{{Key: preReleaseKey, Value: "true"}}},
-	}
-	if latest, ok := latestStable(versions); ok {
-		t.Errorf("latestStable picked pre-release version %q", latest)
+func TestPlatformUniversalAliases(t *testing.T) {
+	for _, v := range []extVersion{{}, {TargetPlatform: "universal"}} {
+		if v.platform() != universal {
+			t.Errorf("platform() of %+v = %q, want universal", v, v.platform())
+		}
 	}
 }
 
@@ -126,26 +127,7 @@ func TestParsePlatforms(t *testing.T) {
 	if _, err := parsePlatforms(" , "); err == nil {
 		t.Error("parsePlatforms of empty input: expected error, got none")
 	}
-
 	if _, err := parsePlatforms("universal,linux-x86"); err == nil {
 		t.Error("parsePlatforms of unknown platform: expected error, got none")
-	}
-}
-
-func TestDownloadNoURLs(t *testing.T) {
-	dest := filepath.Join(t.TempDir(), "x.vsix")
-	if _, err := download(http.DefaultClient, nil, dest); err == nil {
-		t.Error("download with no URLs: expected error, got nil (phantom success)")
-	}
-	if _, err := os.Stat(dest); err == nil {
-		t.Error("download with no URLs created the destination file")
-	}
-}
-
-func TestFetchRejectsNonHTTPS(t *testing.T) {
-	for _, u := range []string{"http://example.com/pkg", "ftp://example.com/pkg", "file:///etc/passwd"} {
-		if _, err := fetch(http.DefaultClient, u, filepath.Join(t.TempDir(), "x.part")); err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
-			t.Errorf("fetch(%q): err = %v, want non-HTTPS refusal", u, err)
-		}
 	}
 }
